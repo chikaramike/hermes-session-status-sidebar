@@ -178,3 +178,27 @@ describe('socket holds for polled remote agents', () => {
     assert.deepEqual(Object.fromEntries(held), { atlas: 0, wren: 0, lark: 0 })
   })
 })
+
+describe('opt-in: also read agents on this device', () => {
+  test('off by default: local agents are never asked', async () => {
+    assert.ok(!remoteLiveOwners(OWNERS, ATLAS).some(item => item.kind === 'local'))
+  })
+
+  test('on: local agents are asked too; ssh and cloud still never', async () => {
+    assert.deepEqual(remoteLiveOwners(OWNERS, ATLAS, { readLocal: true }).map(item => item.profile).sort(), ['fern', 'lark', 'wren'])
+    const asked = []
+    const api = {
+      request: async () => ({ sessions: [] }),
+      requestProfile: async route => {
+        asked.push(route.profile)
+        assert.ok(['remote', 'local'].includes(OWNERS[`agent:${route.connectionId}:${route.profile}`].kind))
+        return route.profile === 'fern' ? { sessions: [{ id: 'f1', session_key: 'f1', status: 'working' }] } : { sessions: [] }
+      }
+    }
+    const live = buildLive(await collectAllLive(api, ATLAS, { owners: OWNERS, rows: ROWS, readLocal: true }), new Set(), {})
+    assert.equal(statusBucket(row('f1', FERN), live), 'working')
+    assert.equal(statusBucket(row('m1', MOSS), live), 'unknown')
+    assert.equal(statusBucket(row('k1', KELP), live), 'unknown')
+    assert.ok(!asked.includes('moss') && !asked.includes('kelp'))
+  })
+})

@@ -743,11 +743,17 @@ export async function collectLive(api, owner, options) {
  * to the URL); it starts no process, and the server routes it only to an
  * agent it already serves, refusing others (core `gateway/session_controls.py`
  * `_sibling_for`). Local, ssh and cloud sources can start or wake a backend,
- * so they are never asked and show Status unavailable.
+ * so they are never asked and show Status unavailable, except that agents
+ * on this device are asked when the user turns on `readLocal` (the switch says
+ * it may start a stopped agent's gateway). ssh and cloud are never asked.
  */
-export function remoteLiveOwners(owners, openOwner) {
+export function remoteLiveOwners(owners, openOwner, { readLocal = false } = {}) {
   return Object.values(owners || {}).filter(
-    owner => owner.kind === 'remote' && owner.listed === true && owner.liveRoute && owner.key !== openOwner?.key
+    owner =>
+      (owner.kind === 'remote' || (readLocal && owner.kind === 'local')) &&
+      owner.listed === true &&
+      owner.liveRoute &&
+      owner.key !== openOwner?.key
   )
 }
 
@@ -802,7 +808,7 @@ export function releaseRemoteSockets() {
 export async function collectAllLive(api, openOwner, options) {
   const owners = options?.owners ?? {}
   const rows = Array.isArray(options?.rows) ? options.rows : []
-  const remotes = typeof api.requestProfile === 'function' ? remoteLiveOwners(owners, openOwner) : []
+  const remotes = typeof api.requestProfile === 'function' ? remoteLiveOwners(owners, openOwner, { readLocal: options?.readLocal === true }) : []
   retainRemoteSockets(api, remotes, options?.activeConnectionId ?? openOwner?.connectionId ?? null)
   const parts = await Promise.all([
     collectLive(api, openOwner, options),
@@ -1022,7 +1028,7 @@ export function invalidationFor(type) {
 // Panel state: preferences and view (pure), store (ctx.storage-backed)
 // ---------------------------------------------------------------------------
 
-export const DEFAULT_PREFS = Object.freeze({ mode: 'agents', buckets: null, needsYouOnly: false })
+export const DEFAULT_PREFS = Object.freeze({ mode: 'agents', buckets: null, needsYouOnly: false, readLocal: false })
 
 /** Saved preferences, with anything unknown dropped. `buckets: null` means all statuses. */
 export function normalizePrefs(raw) {
@@ -1032,7 +1038,9 @@ export function normalizePrefs(raw) {
   return {
     mode: GROUP_MODES.includes(value.mode) ? value.mode : DEFAULT_PREFS.mode,
     buckets: chosen ? STATUS_ORDER.filter(bucket => chosen.has(bucket)) : null,
-    needsYouOnly: value.needsYouOnly === true
+    needsYouOnly: value.needsYouOnly === true,
+    // Opt-in: asking an agent on this device may start its gateway if it is stopped.
+    readLocal: value.readLocal === true
   }
 }
 
@@ -1171,9 +1179,15 @@ function createStore(ctx) {
       }
     },
     setPrefs(patch) {
-      const next = normalizePrefs({ ...prefs.get(), ...patch })
+      const before = prefs.get()
+      const next = normalizePrefs({ ...before, ...patch })
       prefs.set(next)
       ctx.storage.set(PREFS_KEY, next)
+
+      // Turning local reads on or off changes who is asked: refresh live status now.
+      if (next.readLocal !== before.readLocal) {
+        void queryClient.invalidateQueries({ queryKey: LIVE_KEY })
+      }
     },
     toggleCollapsed(key) {
       const next = { ...collapsed.get() }
@@ -1220,6 +1234,10 @@ const EN = {
     reset: 'Show all statuses',
     needsYou: 'Needs you only'
   },
+  readLocal: {
+    label: 'Also read agents on this device',
+    hint: 'Ask agents on this device for live status too. If an agent is stopped, this starts its gateway, which also runs its bots and scheduled jobs.'
+  },
   needsYouCount: count => (count === 1 ? '1 chat needs you. Click to show only chats that need you.' : `${count} chats need you. Click to show only chats that need you.`),
   loading: 'Loading chats',
   loadError: 'Could not load chats.',
@@ -1234,7 +1252,7 @@ const EN = {
     degraded: label => `${label}: some chats could not be read, so this list may be incomplete.`
   },
   liveUnavailable: 'Live status could not be read. Showing stored status only.',
-  liveOthers: 'Live status is read from the agent open in this window and from agents on remote connections. Agents on this device, SSH or cloud connections show Status unavailable.',
+  liveOthers: 'Live status is read from the agent open in this window and from agents on remote connections. Agents on this device (unless turned on in the status menu), SSH or cloud connections show Status unavailable.',
   openFailed: 'Could not open that chat.',
   next: {
     command: 'Next chat that needs me',
@@ -1267,6 +1285,10 @@ const JA = {
     some: (count, total) => `${total} 件中 ${count} 件の状態`,
     reset: 'すべての状態を表示',
     needsYou: '要対応のみ'
+  },
+  readLocal: {
+    label: 'このデバイスのエージェントも取得',
+    hint: 'このデバイスのエージェントからもライブの状態を取得します。停止中のエージェントはゲートウェイが起動し、ボットや予定ジョブも動き出します。'
   },
   needsYouCount: count => `要対応のチャット ${count} 件。クリックで要対応のみ表示します。`,
   loading: 'チャットを読み込み中',
@@ -1341,8 +1363,13 @@ const loadSessions = () => collectSessions(host)
 const atomValue = name => host.state[name]?.get?.() ?? null
 // Live status comes only from the gateway this window already has open (see openGatewayOwner).
 const openOwnerFor = data => openGatewayOwner(data?.agents ?? {}, atomValue('connectionId'), atomValue('profile'))
-const loadLiveFor = data =>
-  collectAllLive(host, openOwnerFor(data), { owners: data?.agents ?? {}, rows: data?.rows ?? [], activeConnectionId: atomValue('connectionId') })
+const loadLiveFor = (data, prefs = DEFAULT_PREFS) =>
+  collectAllLive(host, openOwnerFor(data), {
+    owners: data?.agents ?? {},
+    rows: data?.rows ?? [],
+    activeConnectionId: atomValue('connectionId'),
+    readLocal: prefs.readLocal === true
+  })
 const currentKeyFor = data => focusKey(data?.agents ?? {}, atomValue('focusedSessionOwner'), atomValue('focusedStoredSessionId'))
 
 function useSessions() {
@@ -1352,7 +1379,7 @@ function useSessions() {
 /** The live query function: read the open gateway, then feed the unseen tracker. */
 async function fetchLive(store, sessions) {
   const data = sessions ?? queryClient.getQueryData(SESSIONS_KEY)
-  const active = await loadLiveFor(data)
+  const active = await loadLiveFor(data, store.prefs.get())
   store.observeLive(active, currentKeyFor(data))
 
   return active
@@ -1443,6 +1470,19 @@ function StatusFilter({ prefs, store, t }) {
             disabled: prefs.buckets == null,
             onSelect: () => store.setPrefs({ buckets: null }),
             children: t('filter.reset')
+          }),
+          jsx(DropdownMenuSeparator, {}),
+          jsxs(DropdownMenuItem, {
+            className: 'sss-filter-item',
+            title: t('readLocal.hint'),
+            onSelect: event => {
+              event.preventDefault()
+              store.setPrefs({ readLocal: !store.prefs.get().readLocal })
+            },
+            children: [
+              jsx(Codicon, { name: 'check', style: { visibility: prefs.readLocal ? 'visible' : 'hidden' } }),
+              jsx('span', { children: t('readLocal.label') })
+            ]
           })
         ]
       })

@@ -135,9 +135,9 @@ test('preferences persist through ctx.storage', () => {
   storage.set('prefs.v1', { mode: 'sessions', buckets: ['unread'], needsYouOnly: true })
   const store = plugin.register(ctx)
 
-  assert.deepEqual(store.prefs.get(), { mode: 'sessions', buckets: ['unread'], needsYouOnly: true })
+  assert.deepEqual(store.prefs.get(), { mode: 'sessions', buckets: ['unread'], needsYouOnly: true, readLocal: false })
   store.setPrefs({ mode: 'projects' })
-  assert.deepEqual(storage.get('prefs.v1'), { mode: 'projects', buckets: ['unread'], needsYouOnly: true })
+  assert.deepEqual(storage.get('prefs.v1'), { mode: 'projects', buckets: ['unread'], needsYouOnly: true, readLocal: false })
 
   store.toggleCollapsed('agent:local:atlas')
   assert.deepEqual(storage.get('collapsed.v1'), { 'agent:local:atlas': true })

@@ -4,8 +4,8 @@ import { describe, test } from 'node:test'
 import { DEFAULT_PREFS, groupLabel, nextNeedsYou, normalizePrefs, STATUS_ORDER, toggleBucket } from '../desktop/plugin.js'
 
 describe('normalizePrefs', () => {
-  test('defaults: Agents, all statuses, not Needs you only', () => {
-    assert.deepEqual(DEFAULT_PREFS, { mode: 'agents', buckets: null, needsYouOnly: false })
+  test('defaults: Agents, all statuses, not Needs you only, local reads off', () => {
+    assert.deepEqual(DEFAULT_PREFS, { mode: 'agents', buckets: null, needsYouOnly: false, readLocal: false })
     assert.deepEqual(normalizePrefs(undefined), DEFAULT_PREFS)
     assert.deepEqual(normalizePrefs('junk'), DEFAULT_PREFS)
   })
@@ -14,8 +14,11 @@ describe('normalizePrefs', () => {
     assert.deepEqual(normalizePrefs({ mode: 'projects', buckets: ['unread', 'nope', 'working', 'unread'], needsYouOnly: true, extra: 1 }), {
       mode: 'projects',
       buckets: ['unread', 'working'],
-      needsYouOnly: true
+      needsYouOnly: true,
+      readLocal: false
     })
+    assert.equal(normalizePrefs({ readLocal: true }).readLocal, true)
+    assert.equal(normalizePrefs({ readLocal: 'yes' }).readLocal, false)
     assert.deepEqual(normalizePrefs({ mode: 'tree', buckets: 'unread', needsYouOnly: 'yes' }), DEFAULT_PREFS)
   })
 })

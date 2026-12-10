@@ -285,3 +285,14 @@ describe('working colors', () => {
     assert.match(source, /\.sss-row\[data-bucket=working\] \.sss-row-status\{color:var\(--ui-accent\)\}/)
   })
 })
+
+describe('local reads switch', () => {
+  test('appears in the status menu, off by default, and toggles', () => {
+    const { pane, store, dispose } = setup()
+    assert.ok(walk(pane.render()).includes('readLocal.label'))
+    assert.equal(store.prefs.get().readLocal, false)
+    store.setPrefs({ readLocal: true })
+    assert.equal(store.prefs.get().readLocal, true)
+    dispose()
+  })
+})

@@ -6,11 +6,17 @@ The panel stays open while you click through it. The chat you pick opens in the 
 
 It is a community stopgap for the redesigned Chats sidebar feature request [NousResearch/hermes-agent#167238](https://github.com/NousResearch/hermes-agent/issues/167238) (Group by Agents/Sessions/Projects plus a global Status sort). It does not change the built-in Chats sidebar; desktop plugins cannot.
 
+<img src="docs/images/window.png" width="800" alt="Mock-up with sample data: Hermes Desktop with the Chat status panel docked on the right, listing chats from four agents by status.">
+
+*Mock-ups with sample data; agent, project and chat names are made up.*
+
 ## Status
 
 Beta. Not yet published to the plugin catalog; install it by hand as described in [Beta install](#beta-install). The plugin ships disabled (`defaultEnabled: false`): turn it on in Settings > Plugins.
 
 ## What it does
+
+<img src="docs/images/chat-status.png" width="480" alt="Mock-up with sample data: the Chat status panel in the Sessions grouping, one chat per status from Needs input down to Status unavailable.">
 
 - A right-sidebar pane, docked as a tab beside Overview, available next to the chat view. Group by Agents (default), Sessions (flat list) or Projects; the choice is remembered.
 - Status order: Needs input, Errored, Unread, Working, Draft, Idle, Status unavailable. Unread ranks above Working on purpose, which differs from the core order.
@@ -19,6 +25,9 @@ Beta. Not yet published to the plugin catalog; install it by hand as described i
 - Each row's dot shows the same status as its label, in the same colors as core's dots. A chat the plugin sees working shows a spinner instead. Core's own dot is not used here: it is keyed by chat id for the window's connection only, so beside the plugin's label it could disagree (for example another agent's Needs input). Core states the plugin does not track, such as a background job, delegated work or a stalled turn, are not shown.
 - Clicking a row opens the chat in the center workspace (Cmd/Ctrl-click opens a new tab). The pane stays open. Right-click a row for Open, Open in new tab and, for chats on the window's connection, Color. Core keeps the chosen color in the Desktop's own storage (on this device, not on the gateway), so it stays after the plugin is removed; clear it with "No color". Pin is not offered because core saves pins on the gateway. Archive, rename and delete are not available to plugins yet; use the Chats sidebar.
 - Read-only toward the gateway. It never answers approvals or questions (you answer those in the chat itself) and never writes sessions or config. The only change it can make is a chat color you pick from the menu, stored by core on this device.
+
+
+<img src="docs/images/menus.png" width="640" alt="Mock-up with sample data: the status menu with the Also read agents on this device option and its warning, and a row's right-click menu with Open, Open in new tab and Color.">
 
 ## Where status comes from, and its limits
 

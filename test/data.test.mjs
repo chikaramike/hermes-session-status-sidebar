@@ -33,7 +33,7 @@ function fakeApi({ agents, routes = [], pages = {}, failures = {} }) {
 describe('routeFor', () => {
   test('local agents are pinned to the local connection, never the null (active) route', () => {
     // A null route goes to the active connection: with a remote primary it read
-    // that machine's same-named profile as "this device" (Mike's Mac smoke test).
+    // that machine's same-named profile as "this device" (a live smoke test).
     assert.deepEqual(routeFor(LOCAL, []), { connectionId: 'local', mode: 'local', profile: 'atlas', targetProfile: 'atlas' })
     const registered = { connectionId: 'local', mode: 'local', profile: 'atlas', targetProfile: 'atlas', primary: true }
     assert.equal(routeFor(LOCAL, [registered]), registered)

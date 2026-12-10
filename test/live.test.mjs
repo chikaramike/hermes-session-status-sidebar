@@ -124,7 +124,7 @@ describe('collectLive (B1: never dials another backend)', () => {
     assert.deepEqual([...live.waiting], [K('stored-1')])
   })
 
-  test('a recently touched chat on a stopped agent never causes a request (Evaluator B1 probe)', async () => {
+  test('a recently touched chat on a stopped agent never causes a request (review B1 probe)', async () => {
     // Stored recency is not evidence of a running backend. Nothing in the
     // plugin turns a row into a request; only the open owner is ever asked.
     const fake = api(() => ({ sessions: [] }))
@@ -160,7 +160,7 @@ describe('per-owner coverage (B2)', () => {
     assert.equal(statusBucket(row('s', 'atlas', 'studio'), live), 'unknown')
   })
 
-  test('a failed read: the owner is unknown, not idle (Evaluator B2 probe)', async () => {
+  test('a failed read: the owner is unknown, not idle (review B2 probe)', async () => {
     const failing = await collectLive({ request: async () => Promise.reject(new Error('offline')) }, WREN)
     const live = buildLive(failing, new Set(), {})
     assert.equal(statusBucket(row('chat-wren', 'wren', 'local', { is_active: true }), live), 'unknown')
@@ -197,7 +197,7 @@ describe('nextUnseen (B2: only a read owner can finish a chat)', () => {
     assert.deepEqual([...next], [K('a')])
   })
 
-  test('a failed poll never creates Unread (Evaluator B2 probe)', async () => {
+  test('a failed poll never creates Unread (review B2 probe)', async () => {
     const previous = P({ sessions: [{ id: 'rt-wren', session_key: 'chat-wren', status: 'working' }] }, WREN)
     const failed = await collectLive({ request: async () => Promise.reject(new Error('offline')) }, WREN)
     assert.equal(nextUnseen(new Set(), previous, failed, null).size, 0)
@@ -228,7 +228,7 @@ describe('nextUnseen (B2: only a read owner can finish a chat)', () => {
 })
 
 describe('owner-scoped identity (B3)', () => {
-  test('the same stored id on two connections lists both (Evaluator B3 probe)', () => {
+  test('the same stored id on two connections lists both (review B3 probe)', () => {
     const rows = [row('same-id', 'atlas', 'local'), row('same-id', 'atlas', 'studio')]
     assert.equal(listableRows(rows).length, 2)
   })
@@ -238,7 +238,7 @@ describe('owner-scoped identity (B3)', () => {
     assert.deepEqual(listableRows(copied).map(rowKey), [K('copied', 'atlas'), K('copied', 'wren')])
   })
 
-  test('working on one owner does not mark a same-id chat of another owner (Evaluator B3 probe)', () => {
+  test('working on one owner does not mark a same-id chat of another owner (review B3 probe)', () => {
     const live = buildLive(P({ sessions: [{ id: 'rt-a', session_key: 'same-id', status: 'working' }] }, ATLAS), new Set(), {})
     assert.equal(statusBucket(row('same-id', 'atlas'), live), 'working')
     assert.equal(statusBucket(row('same-id', 'wren'), live), 'unknown')

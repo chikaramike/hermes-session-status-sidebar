@@ -199,7 +199,7 @@ describe('main chat rows', () => {
 })
 
 describe('row lead', () => {
-  test("a chat the plugin saw working spins; every other row shows core's status dot", () => {
+  test("a chat the plugin saw working spins; every other row's dot shows the plugin's own status", () => {
     const { pane, dispose } = setup()
     const chat = (id, n = 3) => ({ id, title: id, message_count: n, profile: 'atlas', connection_id: 'local', source: 'desktop', last_active: 5 })
     queryState({
@@ -220,10 +220,11 @@ describe('row lead', () => {
     // The walker visits a lone element child twice (as children and as a prop), so collapse repeats.
     const leads = text
       .slice(rowStart)
-      .filter(item => item === '<GlyphSpinner>' || item === '<SessionStatusDot>' || item === '<RowButton>')
+      .filter(item => item === '<GlyphSpinner>' || item.startsWith('dot:') || item === '<RowButton>')
       .filter((item, index, all) => item !== '<RowButton>' && item !== all[index - 1])
     assert.equal(text.filter(item => item === '<RowButton>').length, 2)
-    assert.deepEqual(leads, ['<GlyphSpinner>', '<SessionStatusDot>'])
+    assert.deepEqual(leads, ['<GlyphSpinner>', 'dot:idle'])
+    assert.ok(!text.includes('<SessionStatusDot>'), 'core dot is not used beside the plugin label')
     dispose()
   })
 })
@@ -289,7 +290,10 @@ describe('working colors', () => {
 describe('local reads switch', () => {
   test('appears in the status menu, off by default, and toggles', () => {
     const { pane, store, dispose } = setup()
-    assert.ok(walk(pane.render()).includes('readLocal.label'))
+    const text = walk(pane.render())
+    assert.ok(text.includes('readLocal.label'))
+    // The risk warning is visible menu text, not only a tooltip.
+    assert.ok(text.includes('readLocal.hint'))
     assert.equal(store.prefs.get().readLocal, false)
     store.setPrefs({ readLocal: true })
     assert.equal(store.prefs.get().readLocal, true)
@@ -309,13 +313,24 @@ describe('row right-click menu', () => {
     dispose()
   })
 
-  test('pin and color only for chats on the window connection, and only with the SDK action', async () => {
+  test('color only for chats on the window connection, and only with the SDK action; never pin', async () => {
     const { rowMenuActions } = await import('../desktop/plugin.js')
     const api = { pin: () => undefined, setColor: () => undefined }
-    assert.deepEqual(rowMenuActions({ connection_id: 'harbor' }, 'harbor', api), { open: true, openTab: true, pin: true, color: true })
-    assert.deepEqual(rowMenuActions({ connection_id: 'local' }, 'harbor', api), { open: true, openTab: true, pin: false, color: false })
-    assert.deepEqual(rowMenuActions({ connection_id: null }, null, api), { open: true, openTab: true, pin: true, color: true })
-    assert.deepEqual(rowMenuActions({ connection_id: 'harbor' }, 'harbor', undefined), { open: true, openTab: true, pin: false, color: false })
+    assert.deepEqual(rowMenuActions({ connection_id: 'harbor' }, 'harbor', api), { open: true, openTab: true, color: true })
+    assert.deepEqual(rowMenuActions({ connection_id: 'local' }, 'harbor', api), { open: true, openTab: true, color: false })
+    assert.deepEqual(rowMenuActions({ connection_id: null }, null, api), { open: true, openTab: true, color: true })
+    assert.deepEqual(rowMenuActions({ connection_id: 'harbor' }, 'harbor', undefined), { open: true, openTab: true, color: false })
+  })
+
+  test('the menu never offers Pin or Unpin, and the source never calls sessions.pin (a gateway write)', async () => {
+    const { pane, dispose } = setup()
+    const chat = { id: 'c', title: 'c', message_count: 3, profile: 'atlas', connection_id: 'local', source: 'desktop', last_active: 5 }
+    queryState({ sessions: { data: { rows: [chat], agents: OWNERS, unavailable: [] } } })
+    const text = walk(pane.render())
+    assert.ok(!text.some(item => /menu\.(un)?pin/.test(item)))
+    const source = (await import('node:fs')).readFileSync(new URL('../desktop/plugin.js', import.meta.url), 'utf8')
+    assert.doesNotMatch(source, /sessions\.pin\(|\.pin\(row/)
+    dispose()
   })
 })
 
@@ -326,5 +341,39 @@ describe('status label colors match core dots', () => {
     assert.match(source, /data-bucket=errored\] \.sss-row-status\{color:var\(--portal-text-danger,var\(--dt-destructive\)\)\}/)
     assert.match(source, /data-bucket=unread\] \.sss-row-status\{color:var\(--ui-success\)\}/)
     assert.match(source, /data-bucket=working\] \.sss-row-status\{color:var\(--ui-accent\)\}/)
+  })
+})
+
+describe('row dot follows the status label', () => {
+  const chat = (id, extra = {}) => ({ id, title: id, message_count: 3, profile: 'atlas', connection_id: 'local', source: 'desktop', last_active: 5, ...extra })
+
+  test('Needs input, Errored-free Unread, Status unavailable and Idle each get a dot of their own bucket', () => {
+    const { pane, dispose } = setup()
+    queryState({
+      sessions: {
+        data: {
+          rows: [chat('wait'), chat('stored-unread', { unread: true }), chat('remote', { connection_id: 'harbor' }), chat('quiet')],
+          agents: OWNERS,
+          unavailable: []
+        }
+      },
+      live: {
+        data: {
+          byRuntime: {},
+          waiting: new Set(['local\natlas\nwait']),
+          working: new Set(),
+          covered: new Set(['agent:local:atlas']),
+          failed: new Map(),
+          ambiguous: new Set()
+        }
+      }
+    })
+    const text = walk(pane.render())
+    const rowText = text.slice(text.indexOf('<RowButton>'))
+    const dots = rowText.filter(item => item.startsWith('dot:')).filter((item, index, all) => item !== all[index - 1])
+    const labels = rowText.filter(item => /^status\.[a-z-]+$/.test(item)).map(item => `dot:${item.slice(7)}`)
+    assert.deepEqual(dots, labels, 'each row dot matches its label')
+    assert.deepEqual([...new Set(dots)].sort(), ['dot:idle', 'dot:needs-input', 'dot:unknown', 'dot:unread'])
+    dispose()
   })
 })

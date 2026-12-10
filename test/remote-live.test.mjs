@@ -202,3 +202,66 @@ describe('opt-in: also read agents on this device', () => {
     assert.ok(!asked.includes('moss') && !asked.includes('kelp'))
   })
 })
+
+describe('socket holds end when polling stops', () => {
+  const holdApi = () => {
+    const held = new Map()
+    const api = fakeApi({})
+    api.retainProfileSocket = route => {
+      held.set(route.profile, (held.get(route.profile) ?? 0) + 1)
+      return () => held.set(route.profile, held.get(route.profile) - 1)
+    }
+    return { api, held }
+  }
+
+  test('a one-shot read (next-chat command) takes no holds and keeps existing ones', async () => {
+    const { releaseRemoteSockets, heldSocketCount } = await import('../desktop/plugin.js')
+    releaseRemoteSockets()
+    const { api, held } = holdApi()
+    await collectAllLive(api, FERN, { owners: OWNERS, rows: ROWS, activeConnectionId: 'local', retain: false })
+    assert.equal(heldSocketCount(), 0)
+    assert.deepEqual(Object.fromEntries(held), {})
+    // A polling pane holds; a one-shot afterwards leaves those holds alone.
+    await collectAllLive(api, FERN, { owners: OWNERS, rows: ROWS, activeConnectionId: 'local' })
+    await collectAllLive(api, ATLAS, { owners: OWNERS, rows: ROWS, activeConnectionId: 'harbor', retain: false })
+    assert.deepEqual(Object.fromEntries(held), { atlas: 1, wren: 1, lark: 1 })
+    releaseRemoteSockets()
+    assert.equal(heldSocketCount(), 0)
+  })
+
+  test('holds are a lease: released when no poll renews them', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const { releaseRemoteSockets, heldSocketCount, SOCKET_LEASE_MS } = await import('../desktop/plugin.js')
+    releaseRemoteSockets()
+    const { api, held } = holdApi()
+    await collectAllLive(api, FERN, { owners: OWNERS, rows: ROWS, activeConnectionId: 'local' })
+    assert.equal(heldSocketCount(), 3)
+    // A poll inside the lease renews it.
+    t.mock.timers.tick(SOCKET_LEASE_MS - 1000)
+    await collectAllLive(api, FERN, { owners: OWNERS, rows: ROWS, activeConnectionId: 'local' })
+    t.mock.timers.tick(SOCKET_LEASE_MS - 1000)
+    assert.equal(heldSocketCount(), 3)
+    // Polling stops (pane hidden or collapsed, window in the background): the lease runs out.
+    t.mock.timers.tick(2000)
+    assert.equal(heldSocketCount(), 0)
+    assert.deepEqual(Object.fromEntries(held), { atlas: 0, wren: 0, lark: 0 })
+    assert.ok(SOCKET_LEASE_MS > 15000 + 8000, 'longer than the slowest poll plus its timeout')
+  })
+
+  test('the pane releases its holds when it unmounts', async () => {
+    const source = (await import('node:fs')).readFileSync(new URL('../desktop/plugin.js', import.meta.url), 'utf8')
+    assert.match(source, /useEffect\(\(\) => releaseRemoteSockets, \[\]\)/)
+  })
+
+  test('a roster entry without connectionKind is unknown and never polled', async () => {
+    const api = {
+      agents: async () => ({ agents: [{ connectionId: 'mystery', connectionLabel: 'Mystery', profile: 'atlas' }] }),
+      profileRoutes: async () => [],
+      listPersistedSessions: async () => ({ sessions: [{ id: 'm1', message_count: 2, source: 'desktop' }] })
+    }
+    const { agents: owners } = await collectSessions(api)
+    const owner = Object.values(owners).find(item => item.connectionId === 'mystery')
+    assert.equal(owner.kind, 'unknown')
+    assert.ok(!remoteLiveOwners(owners, null, { readLocal: true }).some(item => item.connectionId === 'mystery'))
+  })
+})

@@ -196,7 +196,7 @@ test('the next-chat command opens the most urgent chat, or says nothing needs yo
     await new Promise(resolve => setTimeout(resolve, 20))
     assert.deepEqual(opened, [['waiting', { intent: 'in-place', profile: 'atlas', route: { connectionId: 'local', mode: 'local', profile: 'atlas', targetProfile: 'atlas' } }]])
 
-    // The cache now holds the first answer. The command must refetch, not reuse it (Evaluator S1).
+    // The cache now holds the first answer. The command must refetch, not reuse it (review S1).
     rows = [{ id: 'idle', message_count: 3, last_active: 50, source: 'desktop' }]
     host.request = async method => (method === 'session.active_list' ? { sessions: [] } : {})
     run()
@@ -252,7 +252,7 @@ test('unseen chats persist, come from live edges and finished turns, and clear o
   assert.equal(store.unseen.get().has(k('b', 'wren')), false)
   assert.equal(store.unseen.get().has(k('b')), true)
 
-  // A completion tagged for another source never marks the open owner's chat (Evaluator R2).
+  // A completion tagged for another source never marks the open owner's chat (review R2).
   store.observeLive(live([k('c')], { 'rt-c': k('c') }), 'other')
   calls.onEvent[0].listener({ type: 'message.complete', session_id: 'rt-c', connectionId: 'studio', profile: 'default' })
   assert.equal(store.unseen.get().has(k('c')), false)

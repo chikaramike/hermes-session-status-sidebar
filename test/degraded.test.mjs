@@ -1,6 +1,6 @@
-// Store read errors in a successful list response (Evaluator B4), and the
+// Store read errors in a successful list response (review B4), and the
 // next-chat command's freshness against a cache that behaves like the shipped
-// React Query client (Evaluator S1).
+// React Query client (review S1).
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 
@@ -28,7 +28,7 @@ describe('pageProblems', () => {
 })
 
 describe('collectSessions with a degraded page (B4)', () => {
-  test('an HTTP success that reports a profile read error is degraded, not an empty success (Evaluator probe)', async () => {
+  test('an HTTP success that reports a profile read error is degraded, not an empty success (review probe)', async () => {
     const result = await collectSessions(
       api({
         atlas: { sessions: [{ id: 'a1', message_count: 2 }] },
@@ -100,7 +100,7 @@ describe('next-chat freshness (S1)', () => {
     assert.equal(client.fetches, 1)
   })
 
-  test('the command ignores a cached Needs input chat that is no longer waiting (Evaluator cache probe)', async () => {
+  test('the command ignores a cached Needs input chat that is no longer waiting (review cache probe)', async () => {
     const { host } = await import('@hermes/plugin-sdk')
     const saved = { ...host }
     const opened = []
@@ -132,15 +132,21 @@ describe('next-chat freshness (S1)', () => {
     })
 
     try {
+      const observed = []
       const store = {
+        prefs: { get: () => ({ mode: 'agents', buckets: null, needsYouOnly: false, readLocal: false }) },
         errored: { get: () => new Set() },
         unseen: { get: () => new Set() },
-        observeLive: () => undefined
+        observeLive: active => observed.push(active)
       }
       await openNextNeedsYou(store, key => key, client)
       assert.deepEqual(opened, [], 'opened a chat from stale cached status')
       assert.deepEqual(notes.map(note => note.kind), ['info'])
       assert.equal(client.fetches, 2, 'both the list and live status were refetched')
+      // The live read really ran (no swallowed TypeError): it covered atlas and found nothing waiting.
+      assert.equal(observed.length, 1)
+      assert.deepEqual([...observed[0].covered], ['agent:local:atlas'])
+      assert.equal(observed[0].waiting.size, 0)
     } finally {
       Object.assign(host, saved)
     }

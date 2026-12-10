@@ -1,4 +1,4 @@
-// Ownership at ingress (Evaluator re-review R1-R3, S-payload): live items,
+// Ownership at ingress (review re-review R1-R3, S-payload): live items,
 // gateway events and main chats are attributed to an owner only on evidence.
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -62,7 +62,7 @@ describe('R1: parity with core (attribute by chat id; shared ids unavailable)', 
     assert.equal(bucket(row('same-id', 'atlas', 'studio'), active), 'unknown')
   })
 
-  test('accepted residual (Mike, 2026-12-10): a copy beyond the loaded rows is not seen, matching core', () => {
+  test('accepted residual: a copy beyond the loaded rows is not seen, matching core', () => {
     // wren's copy of same-id is not among collected rows, so atlas's row takes the status.
     assert.equal(bucket(row('same-id'), parse(INSTALLED, [row('same-id')])), 'needs-input')
   })
@@ -82,7 +82,7 @@ describe('R1: parity with core (attribute by chat id; shared ids unavailable)', 
     assert.equal(one({ connectionId: 'local' }).waiting.size, 0, 'a connection without a profile names nobody')
   })
 
-  test('ambiguity transition: a working chat that becomes shared is unknown, never Unread, and leaves no unseen mark (Evaluator R1 probe)', () => {
+  test('ambiguity transition: a working chat that becomes shared is unknown, never Unread, and leaves no unseen mark (review R1 probe)', () => {
     const before = parse({ sessions: [{ id: 'rt-a', session_key: 'chat', status: 'working' }] }, [row('chat')])
     // Another owner's copy of the id is collected: the same live item is now ambiguous.
     const after = parse({ sessions: [{ id: 'rt-a', session_key: 'chat', status: 'idle' }] }, [row('chat'), row('chat', 'wren')])
@@ -95,7 +95,7 @@ describe('R1: parity with core (attribute by chat id; shared ids unavailable)', 
     assert.equal(statusBucket(row('chat', 'atlas', 'local', { unread: true }), buildLive(after, new Set(), {})), 'unread')
   })
 
-  test('a stale cached roster no longer changes attribution (Evaluator 2f7885c probe)', () => {
+  test('a stale cached roster no longer changes attribution (review 2f7885c probe)', () => {
     // Only "default" is on the roster, but wren's row is not collected: the item is left out, not given to default.
     const DEFAULT = owner('local', 'default')
     const active = parseActiveList(
@@ -109,7 +109,7 @@ describe('R1: parity with core (attribute by chat id; shared ids unavailable)', 
 })
 
 describe('S-payload: a malformed success establishes nothing', () => {
-  test('a response without a sessions array leaves the owner unknown (Evaluator probe)', async () => {
+  test('a response without a sessions array leaves the owner unknown (review probe)', async () => {
     for (const bad of [{}, { sessions: null }, null, 'x']) {
       const active = await collectLive({ request: async () => bad }, ATLAS, { rows: [row('chat')] })
       assert.equal(active.covered.size, 0)
@@ -153,7 +153,7 @@ describe('R3: main chats bound to the active gateway source', () => {
     request: async method => (method === 'profiles.list' ? { profiles: [{ name: 'atlas', canonical_session: { id: 'main-1', resolved_id: 'main-1', message_count: 4 } }] } : {})
   })
 
-  test('a remote active gateway: its main chat belongs to the remote agent, not local (Evaluator R3 probe)', async () => {
+  test('a remote active gateway: its main chat belongs to the remote agent, not local (review R3 probe)', async () => {
     const { rows } = await collectSessions(api('studio'))
     assert.equal(rows.some(r => r.id === 'main-1' && r.connection_id === 'local'), false)
     assert.deepEqual(rows.filter(r => r.id === 'main-1').map(r => [r.connection_id, r.profile]), [['studio', 'atlas']])
@@ -194,13 +194,13 @@ describe('CP1: compression lineage aliases (core lineageAliases parity)', () => 
     assert.deepEqual([...rowAliases(row('plain'))], ['plain'])
   })
 
-  test('Waiting keyed to the root reaches the loaded tip row (Evaluator CP1 probe)', () => {
+  test('Waiting keyed to the root reaches the loaded tip row (review CP1 probe)', () => {
     const active = parse([{ id: 'rt-1', session_key: 'root', status: 'waiting' }], [tip()])
     assert.equal(bucket(tip(), active), 'needs-input')
     assert.equal(active.byRuntime['rt-1'], K('tip'))
   })
 
-  test('Working keyed to an intermediate segment reaches the loaded tip row (Evaluator CP1 probe)', () => {
+  test('Working keyed to an intermediate segment reaches the loaded tip row (review CP1 probe)', () => {
     assert.equal(bucket(tip(), parse([{ id: 'rt-2', session_key: 'middle', status: 'working' }], [tip()])), 'working')
   })
 

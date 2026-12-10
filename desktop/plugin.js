@@ -38,13 +38,13 @@ import {
   queryClient,
   RowButton,
   SegmentedControl,
-  SessionStatusDot,
   SidebarRowLead,
   Switch,
   usePluginI18n,
   useQuery,
   useValue
 } from '@hermes/plugin-sdk'
+import { useEffect } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'session-status-sidebar'
@@ -407,7 +407,8 @@ export async function collectSessions(api, now = Date.now() / 1000) {
       backendProfile,
       route,
       liveRoute: liveRouteFor(agent, routes),
-      kind: agent.connectionKind || (connectionId === 'local' ? 'local' : 'remote'),
+      // A missing kind is unknown, never 'remote': an unknown ssh or cloud entry must never be polled.
+      kind: agent.connectionKind || (connectionId === 'local' ? 'local' : 'unknown'),
       // Its chat list loaded this cycle (a passive read): the source answered.
       listed: !reason || reason === 'degraded'
     }
@@ -775,6 +776,30 @@ const LIVE_REMOTE_TIMEOUT_MS = 8000
 // core, and only remote agents are polled here.
 const retained = new Map()
 
+// Holds are a lease renewed by each poll. When polling stops (the pane is
+// hidden, collapsed or unmounted, or the window is in the background) and no
+// poll renews the lease, every hold is released. Longer than the slowest
+// poll (15 s) plus its request timeout.
+export const SOCKET_LEASE_MS = 45000
+let leaseTimer = null
+
+function renewLease() {
+  if (leaseTimer !== null) {
+    globalThis.clearTimeout(leaseTimer)
+    leaseTimer = null
+  }
+
+  if (retained.size > 0) {
+    leaseTimer = globalThis.setTimeout(releaseRemoteSockets, SOCKET_LEASE_MS)
+    leaseTimer?.unref?.()
+  }
+}
+
+/** Number of sockets currently held (for tests). */
+export function heldSocketCount() {
+  return retained.size
+}
+
 /**
  * Hold sockets for exactly `owners` that are on another connection than the
  * window's; release any no longer held. Agents on the window's own
@@ -801,11 +826,18 @@ export function retainRemoteSockets(api, owners, activeConnectionId = null) {
       retained.set(owner.key, api.retainProfileSocket(owner.liveRoute))
     }
   }
+
+  renewLease()
 }
 
-/** Release every held socket (plugin disposed). */
+/** Release every held socket (polling stopped, pane unmounted, or plugin disposed). */
 export function releaseRemoteSockets() {
-  retainRemoteSockets({}, [])
+  for (const [key, release] of retained) {
+    retained.delete(key)
+    release()
+  }
+
+  renewLease()
 }
 
 /**
@@ -819,7 +851,12 @@ export async function collectAllLive(api, openOwner, options) {
   const owners = options?.owners ?? {}
   const rows = Array.isArray(options?.rows) ? options.rows : []
   const remotes = typeof api.requestProfile === 'function' ? remoteLiveOwners(owners, openOwner, { readLocal: options?.readLocal === true }) : []
-  retainRemoteSockets(api, remotes, options?.activeConnectionId ?? openOwner?.connectionId ?? null)
+
+  // A one-shot read (the next-chat command) takes no holds and leaves the pane's holds as they are.
+  if (options?.retain !== false) {
+    retainRemoteSockets(api, remotes, options?.activeConnectionId ?? openOwner?.connectionId ?? null)
+  }
+
   const parts = await Promise.all([
     collectLive(api, openOwner, options),
     ...remotes.map(async owner => {
@@ -1247,8 +1284,6 @@ const EN = {
   menu: {
     open: 'Open',
     openTab: 'Open in new tab',
-    pin: 'Pin in Chats sidebar',
-    unpin: 'Unpin from Chats sidebar',
     color: 'Color',
     colorClear: 'No color'
   },
@@ -1307,8 +1342,6 @@ const JA = {
   menu: {
     open: '開く',
     openTab: '新しいタブで開く',
-    pin: 'チャット一覧にピン留め',
-    unpin: 'チャット一覧のピン留めを解除',
     color: '色',
     colorClear: '色なし'
   },
@@ -1330,7 +1363,7 @@ const JA = {
     degraded: label => `${label}: 一部のチャットを読み込めなかったため、一覧が不完全な可能性があります。`
   },
   liveUnavailable: 'ライブの状態を取得できません。保存済みの状態のみ表示しています。',
-  liveOthers: 'ライブの状態は、このウィンドウで開いているエージェントとリモート接続のエージェントから取得します。このデバイス、SSH、クラウド接続のエージェントは状態不明と表示されます。',
+  liveOthers: 'ライブの状態は、このウィンドウで開いているエージェントとリモート接続のエージェントから取得します。このデバイスのエージェント（ステータスメニューでオンにした場合を除く）と SSH、クラウド接続のエージェントは状態不明と表示されます。',
   openFailed: 'チャットを開けませんでした。',
   next: {
     command: '次の要対応チャット',
@@ -1349,6 +1382,8 @@ const CSS = `
 .sss-header-row{display:flex;align-items:center;gap:6px;min-width:0}
 .sss-switch{display:flex;align-items:center;gap:6px;margin-left:auto;cursor:pointer;color:var(--ui-text-secondary);font-size:11px;white-space:nowrap}
 .sss-filter-item{display:flex;align-items:center;gap:6px}
+.sss-risk-text{display:flex;flex-direction:column;gap:2px;min-width:0}
+.sss-risk-hint{font-size:0.6875rem;line-height:1.3;color:var(--ui-text-tertiary);white-space:normal;max-width:16rem}
 .sss-dot{flex-shrink:0;width:8px;height:8px;border-radius:9999px;background:var(--ui-text-quaternary)}
 .sss-dot[data-bucket=needs-input]{background:var(--portal-status-attention,var(--ui-status-warning))}
 .sss-dot[data-bucket=errored]{background:var(--portal-text-danger,var(--dt-destructive))}
@@ -1393,12 +1428,13 @@ const loadSessions = () => collectSessions(host)
 const atomValue = name => host.state[name]?.get?.() ?? null
 // Live status comes only from the gateway this window already has open (see openGatewayOwner).
 const openOwnerFor = data => openGatewayOwner(data?.agents ?? {}, atomValue('connectionId'), atomValue('profile'))
-const loadLiveFor = (data, prefs = DEFAULT_PREFS) =>
+const loadLiveFor = (data, prefs = DEFAULT_PREFS, retain = true) =>
   collectAllLive(host, openOwnerFor(data), {
     owners: data?.agents ?? {},
     rows: data?.rows ?? [],
     activeConnectionId: atomValue('connectionId'),
-    readLocal: prefs.readLocal === true
+    readLocal: prefs.readLocal === true,
+    retain
   })
 const currentKeyFor = data => focusKey(data?.agents ?? {}, atomValue('focusedSessionOwner'), atomValue('focusedStoredSessionId'))
 
@@ -1407,18 +1443,20 @@ function useSessions() {
 }
 
 /** The live query function: read the open gateway, then feed the unseen tracker. */
-async function fetchLive(store, sessions) {
+async function fetchLive(store, sessions, retain = true) {
   const data = sessions ?? queryClient.getQueryData(SESSIONS_KEY)
-  const active = await loadLiveFor(data, store.prefs.get())
+  const active = await loadLiveFor(data, store.prefs.get(), retain)
   store.observeLive(active, currentKeyFor(data))
 
   return active
 }
 
-function useLive(store) {
+function useLive(store, enabled = true) {
   return useQuery({
     queryKey: LIVE_KEY,
     queryFn: () => fetchLive(store),
+    // Wait for the chat list: before it loads there are no owners, so a read would mark every chat unknown.
+    enabled,
     staleTime: 2000,
     retry: false,
     refetchInterval: query => pollInterval(query.state.data)
@@ -1503,15 +1541,17 @@ function StatusFilter({ prefs, store, t }) {
           }),
           jsx(DropdownMenuSeparator, {}),
           jsxs(DropdownMenuItem, {
-            className: 'sss-filter-item',
-            title: t('readLocal.hint'),
+            className: 'sss-filter-item sss-risk-item',
             onSelect: event => {
               event.preventDefault()
               store.setPrefs({ readLocal: !store.prefs.get().readLocal })
             },
             children: [
               jsx(Codicon, { name: 'check', style: { visibility: prefs.readLocal ? 'visible' : 'hidden' } }),
-              jsx('span', { children: t('readLocal.label') })
+              jsxs('span', {
+                className: 'sss-risk-text',
+                children: [jsx('span', { children: t('readLocal.label') }), jsx('span', { className: 'sss-risk-hint', children: t('readLocal.hint') })]
+              })
             ]
           })
         ]
@@ -1570,20 +1610,20 @@ function Header({ prefs, store, needsYou, urgent = 0, t }) {
 
 /**
  * Which right-click actions a row offers. Open and Open in new tab always.
- * Pin and Color go through the SDK's `host.sessions` (the same client-side
- * stores core's own menu writes, nothing on the gateway), and only for chats
- * on the window's own connection, the ones core's Chats sidebar lists.
- * Archive, rename and delete have no SDK action, so they are not offered.
+ * Color goes through the SDK's `host.sessions.setColor`, only for chats on
+ * the window's own connection (the ones core's Chats sidebar lists). Core
+ * keeps the color in its own client-side storage, so it stays after the
+ * plugin is removed; nothing is written to the gateway.
+ * Pin is not offered: core mirrors pins to the gateway (sessions.pinned), a
+ * session write. Archive, rename and delete have no SDK action.
  */
 export function rowMenuActions(row, activeConnectionId, sessionsApi) {
   const local = (row.connection_id || 'local') === (activeConnectionId || 'local')
-  const can = local && Boolean(sessionsApi)
 
   return {
     open: true,
     openTab: true,
-    pin: can && typeof sessionsApi.pin === 'function',
-    color: can && typeof sessionsApi.setColor === 'function'
+    color: local && Boolean(sessionsApi) && typeof sessionsApi.setColor === 'function'
   }
 }
 
@@ -1594,18 +1634,8 @@ function RowMenu({ row, owner, t }) {
     jsx(ContextMenuItem, { onSelect: () => void openRow(row, owner, { metaKey: true }, t), children: t('menu.openTab') }, 'tab')
   ]
 
-  if (actions.pin || actions.color) {
-    items.push(jsx(ContextMenuSeparator, {}, 'sep'))
-  }
-
-  if (actions.pin) {
-    items.push(
-      jsx(ContextMenuItem, { onSelect: () => host.sessions.pin(row.id, true), children: t('menu.pin') }, 'pin'),
-      jsx(ContextMenuItem, { onSelect: () => host.sessions.pin(row.id, false), children: t('menu.unpin') }, 'unpin')
-    )
-  }
-
   if (actions.color) {
+    items.push(jsx(ContextMenuSeparator, {}, 'sep'))
     items.push(
       jsxs(
         ContextMenuSub,
@@ -1652,13 +1682,14 @@ function RowBody({ entry, owner, projectName, showAgent, showProject, current, t
     title,
     onClick: event => void openRow(row, owner, event, t),
     children: [
-      // Core's own status dot (the SDK's one status primitive, keyed by stored id), so the dot
-      // always matches the Chats sidebar. A chat the plugin saw working spins instead.
+      // The dot shows the same status as the label. Core's SessionStatusDot is keyed by bare
+      // stored id and knows only the window's connection, so beside the plugin's label it could
+      // disagree (another agent's Needs input, a shared id, an Errored turn). Working spins.
       jsx(SidebarRowLead, {
         children:
           bucket === 'working'
             ? jsx(GlyphSpinner, { ariaLabel: t('status.working'), className: 'sss-spin' })
-            : jsx(SessionStatusDot, { storedSessionId: row.id, session: row })
+            : jsx('span', { className: 'sss-dot', 'data-bucket': bucket, 'aria-hidden': true })
       }),
       jsxs('span', {
         className: 'sss-row-text',
@@ -1723,7 +1754,10 @@ function Panel({ store }) {
   const focusedId = useValue(host.state.focusedStoredSessionId)
   const focusOwner = host.state.focusedSessionOwner ? useValue(host.state.focusedSessionOwner) : null
   const sessions = useSessions()
-  const live = useLive(store)
+  const live = useLive(store, Boolean(sessions.data))
+
+  // The pane going away (hidden, collapsed, closed) stops its polling, so its socket holds go too.
+  useEffect(() => releaseRemoteSockets, [])
   const owners = sessions.data?.agents ?? {}
   const projectNames = useProjectNames(owners).data ?? {}
   const view = buildView(sessions.data?.rows ?? [], buildLive(live.data, erroredRuntime, busyBySession, unseen), prefs)
@@ -1782,7 +1816,7 @@ export async function openNextNeedsYou(store, t, client = queryClient) {
     let active
 
     try {
-      active = await fetchFresh(client, LIVE_KEY, () => fetchLive(store, sessions))
+      active = await fetchFresh(client, LIVE_KEY, () => fetchLive(store, sessions, false))
     } catch {
       active = undefined
     }

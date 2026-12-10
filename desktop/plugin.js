@@ -112,6 +112,9 @@ export function isMessagingRow(row) {
 
 export const GROUP_MODES = Object.freeze(['agents', 'sessions', 'projects'])
 
+/** One agent = one profile on one connection (the same profile name can live on two machines). */
+export const agentKey = (connectionId, profile) => `agent:${connectionId || 'local'}:${profile}`
+
 function groupIdentity(row, mode) {
   if (mode === 'sessions') {
     return { key: 'all', kind: 'all' }
@@ -129,7 +132,7 @@ function groupIdentity(row, mode) {
 
   const connectionId = row.connection_id || 'local'
 
-  return { key: `agent:${connectionId}:${row.profile}`, kind: 'agent', connectionId, profile: row.profile }
+  return { key: agentKey(connectionId, row.profile), kind: 'agent', connectionId, profile: row.profile }
 }
 
 /**
@@ -196,6 +199,146 @@ export function filterRows(entries, buckets, needsYouOnly) {
   const allowed = buckets == null ? null : new Set(buckets)
 
   return entries.filter(entry => (!allowed || allowed.has(entry.bucket)) && (!needsYouOnly || NEEDS_YOU.has(entry.bucket)))
+}
+
+// ---------------------------------------------------------------------------
+// Data: chats from every agent. `api` is the SDK `host` (injected for tests).
+// ---------------------------------------------------------------------------
+
+/** Rows requested per agent. The SDK caps a page at 500, ordered by creation. */
+export const SESSION_LIMIT = 500
+
+const errorText = error => (error && typeof error === 'object' && 'message' in error ? String(error.message) : String(error))
+
+/** Why an agent could not be listed: a sleeping cloud machine, or anything else. */
+export function unavailableReason(error) {
+  return /machine_asleep/.test(errorText(error)) ? 'asleep' : 'unreachable'
+}
+
+/** null for the local source; otherwise the registry's route, else one built from the roster row. */
+export function routeFor(agent, routes) {
+  if (!agent || agent.connectionKind === 'local') {
+    return null
+  }
+
+  const match = (routes || []).find(route => route.connectionId === agent.connectionId && route.profile === agent.profile)
+
+  return (
+    match ?? {
+      connectionId: agent.connectionId,
+      mode: 'remote',
+      profile: agent.profile,
+      targetProfile: agent.targetProfile || agent.profile
+    }
+  )
+}
+
+const backendProfileOf = agent => String(agent?.targetProfile || agent?.profile || '').trim() || 'default'
+
+/**
+ * Read every agent's stored chats. An agent that fails is listed in
+ * `unavailable` (once per remote connection) and is never retried on the
+ * local route: that fallback re-reads this machine's chats under the wrong
+ * agent.
+ * @returns {Promise<{ rows: object[], agents: Record<string, object>, unavailable: object[] }>}
+ */
+export async function collectSessions(api) {
+  const roster = await api.agents()
+  const agents = Array.isArray(roster) ? roster : Array.isArray(roster?.agents) ? roster.agents : []
+  let routes = []
+
+  if (typeof api.profileRoutes === 'function' && agents.some(agent => agent.connectionKind !== 'local')) {
+    try {
+      routes = (await api.profileRoutes()) || []
+    } catch {
+      routes = []
+    }
+  }
+
+  const results = await Promise.all(
+    agents.map(async agent => {
+      const route = routeFor(agent, routes)
+      const backendProfile = backendProfileOf(agent)
+
+      try {
+        const page = await api.listPersistedSessions(route, { profile: backendProfile, limit: SESSION_LIMIT })
+
+        return { agent, route, backendProfile, sessions: Array.isArray(page?.sessions) ? page.sessions : [] }
+      } catch (error) {
+        return { agent, route, backendProfile, sessions: [], reason: unavailableReason(error) }
+      }
+    })
+  )
+
+  const rows = []
+  const owners = {}
+  const unavailable = []
+  const reported = new Set()
+
+  for (const { agent, route, backendProfile, sessions, reason } of results) {
+    const connectionId = agent.connectionId || 'local'
+    const key = agentKey(connectionId, agent.profile)
+
+    owners[key] = {
+      key,
+      connectionId,
+      connectionLabel: agent.connectionLabel || connectionId,
+      label: agent.profileMetadata?.display_name || agent.handle || agent.profile,
+      profile: agent.profile,
+      backendProfile,
+      route
+    }
+
+    if (reason) {
+      const local = agent.connectionKind === 'local'
+      const reportKey = local ? key : connectionId
+
+      if (!reported.has(reportKey)) {
+        reported.add(reportKey)
+        unavailable.push({
+          connectionId,
+          label: local ? `${agent.connectionLabel || connectionId} / ${agent.profile}` : agent.connectionLabel || connectionId,
+          reason
+        })
+      }
+
+      continue
+    }
+
+    for (const row of sessions) {
+      rows.push({ ...row, connection_id: connectionId, profile: agent.profile, backend_profile: backendProfile })
+    }
+  }
+
+  return { rows, agents: owners, unavailable }
+}
+
+/**
+ * Project id -> display name, read with the gateway's read-only `projects.list`
+ * once per profile. A profile that fails simply contributes no names.
+ */
+export async function collectProjects(api, profiles) {
+  const names = {}
+
+  if (typeof api.request !== 'function') {
+    return names
+  }
+
+  for (const profile of new Set(profiles)) {
+    try {
+      const result = await api.request('projects.list', { profile })
+
+      for (const project of result?.projects ?? []) {
+        if (project?.id) {
+          names[project.id] = project.name || project.slug || project.id
+        }
+      }
+    } catch {
+      // Names are cosmetic; the group falls back to the project id.
+    }
+  }
+
+  return names
 }
 
 // ---------------------------------------------------------------------------

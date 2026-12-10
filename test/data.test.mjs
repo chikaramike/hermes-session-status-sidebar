@@ -1,0 +1,136 @@
+import assert from 'node:assert/strict'
+import { describe, test } from 'node:test'
+
+import { agentKey, collectProjects, collectSessions, routeFor, unavailableReason } from '../desktop/plugin.js'
+
+const LOCAL = { connectionId: 'local', connectionKind: 'local', connectionLabel: 'This device', profile: 'atlas', handle: 'atlas' }
+const LOCAL_2 = { ...LOCAL, profile: 'juniper', handle: 'juniper', profileMetadata: { display_name: 'Juniper' } }
+const REMOTE = { connectionId: 'studio', connectionKind: 'remote', connectionLabel: 'Studio laptop', profile: 'wren', targetProfile: 'default', handle: 'wren' }
+const ASLEEP = { connectionId: 'cloud', connectionKind: 'remote', connectionLabel: 'Old cloud box', profile: 'kestrel', handle: 'kestrel' }
+
+function fakeApi({ agents, routes = [], pages = {}, failures = {} }) {
+  const calls = []
+
+  return {
+    calls,
+    agents: async () => ({ agents, sources: [], primaryConnectionId: 'local' }),
+    profileRoutes: async () => routes,
+    listPersistedSessions: async (route, options) => {
+      const key = `${route ? route.connectionId : 'local'}:${options.profile}`
+      calls.push({ key, route, options })
+
+      if (failures[key]) {
+        throw new Error(failures[key])
+      }
+
+      return { sessions: pages[key] ?? [], total: (pages[key] ?? []).length }
+    }
+  }
+}
+
+describe('routeFor', () => {
+  test('local agents use the null route', () => {
+    assert.equal(routeFor(LOCAL, []), null)
+  })
+
+  test('remote agents prefer the registry route, else build one', () => {
+    const registered = { connectionId: 'studio', mode: 'remote', profile: 'wren', targetProfile: 'default', extra: 1 }
+    assert.equal(routeFor(REMOTE, [registered]), registered)
+    assert.deepEqual(routeFor(REMOTE, []), { connectionId: 'studio', mode: 'remote', profile: 'wren', targetProfile: 'default' })
+  })
+})
+
+describe('unavailableReason', () => {
+  test('recognizes a sleeping machine', () => {
+    assert.equal(unavailableReason(new Error('409: {"error":"machine_asleep"}')), 'asleep')
+    assert.equal(unavailableReason(new Error('connect ECONNREFUSED')), 'unreachable')
+    assert.equal(unavailableReason('weird'), 'unreachable')
+  })
+})
+
+describe('collectSessions', () => {
+  test('lists every agent, stamps owner fields and keeps backend profile', async () => {
+    const api = fakeApi({
+      agents: [LOCAL, LOCAL_2, REMOTE],
+      pages: {
+        'local:atlas': [{ id: 'a1', profile: 'atlas', connection_id: null }],
+        'local:juniper': [{ id: 'j1', profile: 'juniper' }],
+        'studio:default': [{ id: 'w1', profile: 'default' }]
+      }
+    })
+    const result = await collectSessions(api)
+
+    assert.deepEqual(result.rows.map(r => [r.id, r.connection_id, r.profile, r.backend_profile]), [
+      ['a1', 'local', 'atlas', 'atlas'],
+      ['j1', 'local', 'juniper', 'juniper'],
+      ['w1', 'studio', 'wren', 'default']
+    ])
+    assert.deepEqual(result.unavailable, [])
+    assert.equal(result.agents[agentKey('local', 'juniper')].label, 'Juniper')
+    assert.equal(result.agents[agentKey('studio', 'wren')].connectionLabel, 'Studio laptop')
+    assert.deepEqual(api.calls.map(c => [c.key, c.options.limit]), [
+      ['local:atlas', 500],
+      ['local:juniper', 500],
+      ['studio:default', 500]
+    ])
+  })
+
+  test('an offline connection is reported once and never retried on the local route', async () => {
+    const api = fakeApi({
+      agents: [LOCAL, ASLEEP, { ...ASLEEP, profile: 'robin', handle: 'robin' }],
+      pages: { 'local:atlas': [{ id: 'a1' }] },
+      failures: {
+        'cloud:kestrel': '409: {"error":"machine_asleep"}',
+        'cloud:robin': '409: {"error":"machine_asleep"}'
+      }
+    })
+    const result = await collectSessions(api)
+
+    assert.deepEqual(result.rows.map(r => r.id), ['a1'])
+    assert.deepEqual(result.unavailable, [{ connectionId: 'cloud', label: 'Old cloud box', reason: 'asleep' }])
+    assert.equal(api.calls.filter(c => c.key === 'local:kestrel' || c.key === 'local:robin').length, 0)
+  })
+
+  test('a failing local profile is reported without hiding the others', async () => {
+    const api = fakeApi({
+      agents: [LOCAL, LOCAL_2],
+      pages: { 'local:juniper': [{ id: 'j1' }] },
+      failures: { 'local:atlas': 'disk error' }
+    })
+    const result = await collectSessions(api)
+
+    assert.deepEqual(result.rows.map(r => r.id), ['j1'])
+    assert.deepEqual(result.unavailable, [{ connectionId: 'local', label: 'This device / atlas', reason: 'unreachable' }])
+  })
+
+  test('accepts a bare array roster and a missing profileRoutes', async () => {
+    const api = {
+      agents: async () => [LOCAL],
+      listPersistedSessions: async () => ({ sessions: [{ id: 'x' }] })
+    }
+    const result = await collectSessions(api)
+    assert.deepEqual(result.rows.map(r => r.id), ['x'])
+  })
+})
+
+describe('collectProjects', () => {
+  test('maps project ids to names per profile and ignores failures', async () => {
+    const seen = []
+    const api = {
+      request: async (method, params) => {
+        seen.push([method, params.profile])
+        if (params.profile === 'broken') {
+          throw new Error('no db')
+        }
+        return { projects: [{ id: `p-${params.profile}`, name: `Garden ${params.profile}`, slug: 'g' }, { id: 'nameless', slug: 'tide-tables' }] }
+      }
+    }
+    const names = await collectProjects(api, ['atlas', 'broken', 'atlas'])
+    assert.deepEqual(seen, [['projects.list', 'atlas'], ['projects.list', 'broken']])
+    assert.deepEqual(names, { 'p-atlas': 'Garden atlas', nameless: 'tide-tables' })
+  })
+
+  test('no request function means no names', async () => {
+    assert.deepEqual(await collectProjects({}, ['atlas']), {})
+  })
+})

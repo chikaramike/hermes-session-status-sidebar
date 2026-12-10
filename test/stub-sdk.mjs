@@ -1,21 +1,78 @@
-// No-op stand-ins for every name desktop/plugin.js may import from
-// `@hermes/plugin-sdk`, `react` and `react/jsx-runtime`. Tests exercise the
-// pure model section only; the UI is checked in a running Hermes Desktop.
+// Stand-ins for every name desktop/plugin.js may import from
+// `@hermes/plugin-sdk`, `react` and `react/jsx-runtime`. Components are inert;
+// `atom` is a minimal working store so plugin state can be tested. The UI
+// itself is checked in a running Hermes Desktop.
 const noop = () => undefined
+const component = name => {
+  const fn = () => null
+  Object.defineProperty(fn, 'name', { value: name })
+  return fn
+}
 
 export const PALETTE_AREA = 'palette'
 export const KEYBINDS_AREA = 'keybinds'
 
+export function atom(initial) {
+  let value = initial
+  const listeners = new Set()
+
+  return {
+    get: () => value,
+    set: next => {
+      value = next
+      for (const listener of listeners) listener(value)
+    },
+    subscribe: listener => {
+      listeners.add(listener)
+      listener(value)
+      return () => listeners.delete(listener)
+    }
+  }
+}
+
 export const host = {
   agents: async () => ({ agents: [], sources: [], primaryConnectionId: 'local' }),
   listPersistedSessions: async () => ({ sessions: [], total: 0 }),
+  notify: noop,
   onEvent: () => noop,
-  openSession: noop,
-  paneVisibility: () => ({ get: () => false }),
+  openSession: async () => undefined,
+  paneVisibility: () => atom(false),
   profileRoutes: async () => [],
   request: async () => ({}),
-  state: {}
+  state: {
+    busyBySession: atom({}),
+    focusedStoredSessionId: atom(null)
+  }
 }
+
+export const queryClient = {
+  ensureQueryData: async ({ queryFn }) => queryFn(),
+  getQueryData: () => undefined,
+  invalidateQueries: async () => undefined
+}
+
+// Tests can set globalThis.__sssUseQuery to drive loading, error and data states.
+export const useQuery = options =>
+  typeof globalThis.__sssUseQuery === 'function'
+    ? globalThis.__sssUseQuery(options)
+    : { data: undefined, isPending: true, isError: false, refetch: noop }
+export const useValue = store => store.get()
+export const usePluginI18n = () => key => key
+
+export const Badge = component('Badge')
+export const Button = component('Button')
+export const Codicon = component('Codicon')
+export const DisclosureCaret = component('DisclosureCaret')
+export const DropdownMenu = component('DropdownMenu')
+export const DropdownMenuContent = component('DropdownMenuContent')
+export const DropdownMenuItem = component('DropdownMenuItem')
+export const DropdownMenuSeparator = component('DropdownMenuSeparator')
+export const DropdownMenuTrigger = component('DropdownMenuTrigger')
+export const GlyphSpinner = component('GlyphSpinner')
+export const RowButton = component('RowButton')
+export const SegmentedControl = component('SegmentedControl')
+export const SessionStatusDot = component('SessionStatusDot')
+export const Switch = component('Switch')
 
 export const useCallback = fn => fn
 export const useEffect = noop

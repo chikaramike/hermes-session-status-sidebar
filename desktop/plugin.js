@@ -2,12 +2,39 @@
  * Session Status Sidebar: a Hermes Desktop panel that lists every chat sorted
  * by status (needs input, errored, unread, working) across agents and projects.
  *
- * Early: the model below is tested; the panel is not registered yet. Off by
- * default. See README.md and https://github.com/NousResearch/hermes-agent/issues/167238
+ * A right-sidebar pane. Read-only: it lists and opens chats, and never answers
+ * approvals or questions. Off by default. See README.md and
+ * https://github.com/NousResearch/hermes-agent/issues/167238
  *
  * Plain ESM, loaded uncompiled. Only `@hermes/plugin-sdk`, `react` and
  * `react/jsx-runtime` may be imported.
  */
+
+import {
+  atom,
+  Badge,
+  Button,
+  Codicon,
+  DisclosureCaret,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+  GlyphSpinner,
+  host,
+  queryClient,
+  RowButton,
+  SegmentedControl,
+  SessionStatusDot,
+  Switch,
+  usePluginI18n,
+  useQuery,
+  useValue
+} from '@hermes/plugin-sdk'
+import { jsx, jsxs } from 'react/jsx-runtime'
+
+const ID = 'session-status-sidebar'
 
 // ---------------------------------------------------------------------------
 // Model: pure functions, no SDK or React. Unit-tested under Node (test/).
@@ -436,13 +463,496 @@ export function invalidationFor(type) {
 }
 
 // ---------------------------------------------------------------------------
+// Panel state: preferences and view (pure), store (ctx.storage-backed)
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_PREFS = Object.freeze({ mode: 'agents', buckets: null, needsYouOnly: false })
+
+/** Saved preferences, with anything unknown dropped. `buckets: null` means all statuses. */
+export function normalizePrefs(raw) {
+  const value = raw && typeof raw === 'object' ? raw : {}
+  const chosen = Array.isArray(value.buckets) ? new Set(value.buckets) : null
+
+  return {
+    mode: GROUP_MODES.includes(value.mode) ? value.mode : DEFAULT_PREFS.mode,
+    buckets: chosen ? STATUS_ORDER.filter(bucket => chosen.has(bucket)) : null,
+    needsYouOnly: value.needsYouOnly === true
+  }
+}
+
+/** Flip one status in the filter. All six selected collapses back to null (all). */
+export function toggleBucket(buckets, bucket) {
+  const chosen = new Set(buckets ?? STATUS_ORDER)
+
+  if (chosen.has(bucket)) {
+    chosen.delete(bucket)
+  } else {
+    chosen.add(bucket)
+  }
+
+  return chosen.size === STATUS_ORDER.length ? null : STATUS_ORDER.filter(item => chosen.has(item))
+}
+
+/** Everything the panel shows, from stored rows, live sets and preferences. */
+export function buildView(rows, live, prefs) {
+  const sorted = sortRows(listableRows(rows), live)
+  const filtered = filterRows(sorted, prefs.buckets, prefs.needsYouOnly)
+
+  return {
+    total: sorted.length,
+    needsYou: sorted.filter(entry => NEEDS_YOU.has(entry.bucket)).length,
+    sorted,
+    groups: groupRows(filtered, prefs.mode)
+  }
+}
+
+/** A group's heading. `t` is the plugin translator. */
+export function groupLabel(group, owners, projectNames, t) {
+  if (group.kind === 'agent') {
+    const owner = owners?.[group.key]
+    const label = owner?.label || group.profile
+
+    return owner && owner.connectionId !== 'local' ? `${label} (${owner.connectionLabel})` : label
+  }
+
+  if (group.kind === 'project') {
+    return projectNames?.[group.projectId] || group.projectId || t('group.noProject')
+  }
+
+  return group.kind === 'messaging' ? t('group.messaging') : t('group.all')
+}
+
+/** `host.openSession` options for a row: in place, or a new tab with Cmd/Ctrl like core. */
+export function openOptions(row, owner, event) {
+  const options = {
+    intent: event && (event.metaKey || event.ctrlKey) ? 'tab' : 'in-place',
+    profile: row.backend_profile || row.profile
+  }
+
+  if (owner?.route) {
+    options.route = owner.route
+  }
+
+  return options
+}
+
+const PREFS_KEY = 'prefs.v1'
+const COLLAPSED_KEY = 'collapsed.v1'
+
+function createStore(ctx) {
+  const savedCollapsed = ctx.storage.get(COLLAPSED_KEY, {})
+  const prefs = atom(normalizePrefs(ctx.storage.get(PREFS_KEY, null)))
+  const collapsed = atom(savedCollapsed && typeof savedCollapsed === 'object' && !Array.isArray(savedCollapsed) ? savedCollapsed : {})
+  const errored = atom(new Set())
+
+  return {
+    prefs,
+    collapsed,
+    errored,
+    setPrefs(patch) {
+      const next = normalizePrefs({ ...prefs.get(), ...patch })
+      prefs.set(next)
+      ctx.storage.set(PREFS_KEY, next)
+    },
+    toggleCollapsed(key) {
+      const next = { ...collapsed.get() }
+
+      if (next[key]) {
+        delete next[key]
+      } else {
+        next[key] = true
+      }
+
+      collapsed.set(next)
+      ctx.storage.set(COLLAPSED_KEY, next)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Strings (English first; other locales are added in their own bundles)
+// ---------------------------------------------------------------------------
+
+const EN = {
+  title: 'Status',
+  paneTitle: 'Chat status',
+  group: {
+    agents: 'Agents',
+    sessions: 'Sessions',
+    projects: 'Projects',
+    noProject: 'No project',
+    messaging: 'Messaging',
+    all: 'All chats'
+  },
+  status: {
+    'needs-input': 'Needs input',
+    errored: 'Errored',
+    unread: 'Unread',
+    working: 'Working',
+    draft: 'Draft',
+    idle: 'Idle'
+  },
+  filter: {
+    all: 'All statuses',
+    some: (count, total) => `${count} of ${total} statuses`,
+    reset: 'Show all statuses',
+    needsYou: 'Needs you only'
+  },
+  needsYouCount: count => `${count} chats need you`,
+  loading: 'Loading chats',
+  loadError: 'Could not load chats.',
+  retry: 'Try again',
+  empty: 'No chats yet.',
+  emptyFiltered: 'No chats match these filters.',
+  untitled: 'Untitled chat',
+  unavailable: {
+    asleep: label => `${label} is asleep, so its chats are not listed.`,
+    unreachable: label => `${label} could not be reached, so its chats are not listed.`
+  },
+  liveUnavailable: 'Live status is unavailable. Showing stored status only.',
+  openFailed: 'Could not open that chat.'
+}
+
+// ---------------------------------------------------------------------------
+// Styles: disk plugins are not scanned by Tailwind, so layout lives here.
+// Theme variables only, never hardcoded colors.
+// ---------------------------------------------------------------------------
+
+const CSS = `
+.sss-panel{display:flex;flex-direction:column;height:100%;min-height:0;font-size:12px;color:var(--ui-text-secondary)}
+.sss-header{display:flex;flex-direction:column;gap:6px;padding:8px;border-bottom:1px solid var(--ui-stroke-secondary)}
+.sss-header-row{display:flex;align-items:center;gap:6px;min-width:0}
+.sss-title{flex:1;min-width:0;font-weight:600;color:var(--ui-text-primary)}
+.sss-switch{display:flex;align-items:center;gap:6px;margin-left:auto;cursor:pointer;color:var(--ui-text-secondary);font-size:11px;white-space:nowrap}
+.sss-filter-item{display:flex;align-items:center;gap:6px}
+.sss-body{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:4px}
+.sss-note{display:flex;align-items:center;gap:6px;padding:12px 8px;color:var(--ui-text-tertiary)}
+.sss-group+.sss-group{margin-top:4px}
+.sss-group-header{display:flex;align-items:center;gap:6px;width:100%;padding:4px;border-radius:4px;background:none;border:0;cursor:pointer;text-align:left;font-size:11px;color:var(--ui-text-tertiary)}
+.sss-group-header:hover{background:var(--chrome-action-hover)}
+.sss-group-label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;color:var(--ui-text-secondary)}
+.sss-group-loudest,.sss-group-count{flex-shrink:0;white-space:nowrap}
+.sss-group-loudest[data-bucket=needs-input],.sss-group-loudest[data-bucket=errored]{color:var(--ui-text-primary);font-weight:600}
+.sss-row{display:flex;align-items:center;gap:8px;width:100%;padding:4px 6px;border-radius:4px;text-align:left}
+.sss-row:hover,.sss-row[data-current=true]{background:var(--chrome-action-hover)}
+.sss-row-text{display:flex;flex-direction:column;flex:1;min-width:0}
+.sss-row-title,.sss-row-meta{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sss-row-title{color:var(--ui-text-primary)}
+.sss-row-meta{font-size:11px;color:var(--ui-text-quaternary)}
+.sss-row-status{flex-shrink:0;font-size:11px;color:var(--ui-text-tertiary)}
+.sss-row[data-bucket=needs-input] .sss-row-status,.sss-row[data-bucket=errored] .sss-row-status{color:var(--ui-text-primary);font-weight:600}
+.sss-footer{display:flex;flex-direction:column;gap:2px;padding:6px 8px;border-top:1px solid var(--ui-stroke-secondary);font-size:11px;color:var(--ui-text-quaternary)}
+`
+
+// ---------------------------------------------------------------------------
+// Queries
+// ---------------------------------------------------------------------------
+
+const SESSIONS_KEY = [ID, 'sessions']
+const LIVE_KEY = [ID, 'live']
+
+const loadSessions = () => collectSessions(host)
+const loadLive = async () => parseActiveList(await host.request('session.active_list', {}))
+
+function useSessions() {
+  return useQuery({ queryKey: SESSIONS_KEY, queryFn: loadSessions, staleTime: 10000, refetchInterval: 30000 })
+}
+
+function useLive() {
+  return useQuery({
+    queryKey: LIVE_KEY,
+    queryFn: loadLive,
+    staleTime: 2000,
+    retry: false,
+    refetchInterval: query => pollInterval(query.state.data)
+  })
+}
+
+function useProjectNames(owners) {
+  const profiles = [...new Set(Object.values(owners).filter(owner => !owner.route).map(owner => owner.backendProfile))].sort()
+
+  return useQuery({
+    queryKey: [ID, 'projects', profiles.join(',')],
+    queryFn: () => collectProjects(host, profiles),
+    enabled: profiles.length > 0,
+    staleTime: 300000,
+    refetchInterval: 300000
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Components
+// ---------------------------------------------------------------------------
+
+async function openRow(row, owner, event, t) {
+  try {
+    await host.openSession(row.id, openOptions(row, owner, event))
+  } catch (error) {
+    host.notify({ kind: 'error', message: `${t('openFailed')} ${errorText(error)}` })
+  }
+}
+
+function StatusFilter({ prefs, store, t }) {
+  const selected = new Set(prefs.buckets ?? STATUS_ORDER)
+  const label = prefs.buckets == null ? t('filter.all') : t('filter.some', prefs.buckets.length, STATUS_ORDER.length)
+
+  return jsxs(DropdownMenu, {
+    children: [
+      jsx(DropdownMenuTrigger, {
+        asChild: true,
+        children: jsxs(Button, {
+          variant: 'ghost',
+          size: 'xs',
+          children: [jsx('span', { children: label }), jsx(Codicon, { name: 'chevron-down', size: '0.75rem' })]
+        })
+      }),
+      jsxs(DropdownMenuContent, {
+        align: 'start',
+        children: [
+          ...STATUS_ORDER.map(bucket =>
+            jsxs(
+              DropdownMenuItem,
+              {
+                className: 'sss-filter-item',
+                onSelect: event => {
+                  // Keep the menu open, and read the store so quick toggles never use a stale render.
+                  event.preventDefault()
+                  store.setPrefs({ buckets: toggleBucket(store.prefs.get().buckets, bucket) })
+                },
+                children: [
+                  jsx(Codicon, { name: 'check', style: { visibility: selected.has(bucket) ? 'visible' : 'hidden' } }),
+                  jsx('span', { children: t(`status.${bucket}`) })
+                ]
+              },
+              bucket
+            )
+          ),
+          jsx(DropdownMenuSeparator, {}),
+          jsx(DropdownMenuItem, {
+            disabled: prefs.buckets == null,
+            onSelect: () => store.setPrefs({ buckets: null }),
+            children: t('filter.reset')
+          })
+        ]
+      })
+    ]
+  })
+}
+
+function Header({ prefs, store, needsYou, t }) {
+  return jsxs('div', {
+    className: 'sss-header',
+    children: [
+      jsxs('div', {
+        className: 'sss-header-row',
+        children: [
+          jsx('span', { className: 'sss-title', children: t('title') }),
+          needsYou > 0 && jsx(Badge, { variant: 'warn', size: 'xs', title: t('needsYouCount', needsYou), children: String(needsYou) })
+        ]
+      }),
+      jsx(SegmentedControl, {
+        options: GROUP_MODES.map(mode => ({ id: mode, label: t(`group.${mode}`) })),
+        value: prefs.mode,
+        onChange: mode => store.setPrefs({ mode }),
+        sizing: 'equal'
+      }),
+      jsxs('div', {
+        className: 'sss-header-row',
+        children: [
+          jsx(StatusFilter, { prefs, store, t }),
+          jsxs('label', {
+            className: 'sss-switch',
+            children: [
+              jsx(Switch, {
+                size: 'xs',
+                checked: prefs.needsYouOnly,
+                onCheckedChange: checked => store.setPrefs({ needsYouOnly: checked === true })
+              }),
+              jsx('span', { children: t('filter.needsYou') })
+            ]
+          })
+        ]
+      })
+    ]
+  })
+}
+
+function Row({ entry, owner, projectName, showAgent, showProject, current, t }) {
+  const { row, bucket } = entry
+  const title = row.title || row.preview || t('untitled')
+  const meta = [showAgent ? owner?.label || row.profile : null, showProject ? projectName : null, isMessagingRow(row) ? row.source : null]
+    .filter(Boolean)
+    .join(' · ')
+
+  return jsxs(RowButton, {
+    className: 'sss-row',
+    'data-bucket': bucket,
+    'data-current': current,
+    title,
+    onClick: event => void openRow(row, owner, event, t),
+    children: [
+      jsx(SessionStatusDot, { storedSessionId: row.id, session: row }),
+      jsxs('span', {
+        className: 'sss-row-text',
+        children: [jsx('span', { className: 'sss-row-title', children: title }), meta && jsx('span', { className: 'sss-row-meta', children: meta })]
+      }),
+      jsx('span', { className: 'sss-row-status', children: t(`status.${bucket}`) })
+    ]
+  })
+}
+
+function Group({ group, mode, owners, projectNames, collapsed, store, currentId, t }) {
+  const rows = group.entries.map(entry =>
+    jsx(
+      Row,
+      {
+        entry,
+        owner: owners[agentKey(entry.row.connection_id, entry.row.profile)],
+        projectName: projectNames[entry.row.project_id] || null,
+        showAgent: mode !== 'agents' || group.kind === 'messaging',
+        showProject: mode !== 'projects' || group.kind === 'messaging',
+        current: currentId === entry.row.id,
+        t
+      },
+      `${entry.row.connection_id}:${entry.row.id}`
+    )
+  )
+
+  if (mode === 'sessions') {
+    return jsx('div', { className: 'sss-group', children: rows })
+  }
+
+  const isCollapsed = Boolean(collapsed[group.key])
+  const loudest = STATUS_ORDER[group.rank]
+
+  return jsxs('section', {
+    className: 'sss-group',
+    children: [
+      jsxs('button', {
+        type: 'button',
+        className: 'sss-group-header',
+        'aria-expanded': !isCollapsed,
+        onClick: () => store.toggleCollapsed(group.key),
+        children: [
+          jsx(DisclosureCaret, { open: !isCollapsed }),
+          jsx('span', { className: 'sss-group-label', children: groupLabel(group, owners, projectNames, t) }),
+          jsx('span', { className: 'sss-group-loudest', 'data-bucket': loudest, children: `${t(`status.${loudest}`)} ${group.counts[loudest]}` }),
+          jsx('span', { className: 'sss-group-count', children: `/ ${group.entries.length}` })
+        ]
+      }),
+      !isCollapsed && jsx('div', { children: rows })
+    ]
+  })
+}
+
+function Panel({ store }) {
+  const t = usePluginI18n(ID)
+  const prefs = useValue(store.prefs)
+  const collapsed = useValue(store.collapsed)
+  const erroredRuntime = useValue(store.errored)
+  const busyBySession = useValue(host.state.busyBySession)
+  const currentId = useValue(host.state.focusedStoredSessionId)
+  const sessions = useSessions()
+  const live = useLive()
+  const owners = sessions.data?.agents ?? {}
+  const projectNames = useProjectNames(owners).data ?? {}
+  const view = buildView(sessions.data?.rows ?? [], buildLive(live.data, erroredRuntime, busyBySession), prefs)
+
+  let body
+
+  if (sessions.isPending) {
+    body = jsxs('div', { className: 'sss-note', children: [jsx(GlyphSpinner, {}), t('loading')] })
+  } else if (sessions.isError) {
+    body = jsxs('div', {
+      className: 'sss-note',
+      children: [t('loadError'), jsx(Button, { variant: 'ghost', size: 'xs', onClick: () => void sessions.refetch(), children: t('retry') })]
+    })
+  } else if (view.total === 0) {
+    body = jsx('div', { className: 'sss-note', children: t('empty') })
+  } else if (view.groups.length === 0) {
+    body = jsx('div', { className: 'sss-note', children: t('emptyFiltered') })
+  } else {
+    body = view.groups.map(group =>
+      jsx(Group, { group, mode: prefs.mode, owners, projectNames, collapsed, store, currentId, t }, group.key)
+    )
+  }
+
+  const notes = [
+    ...(sessions.data?.unavailable ?? []).map(item => t(`unavailable.${item.reason}`, item.label)),
+    ...(live.isError ? [t('liveUnavailable')] : [])
+  ]
+
+  return jsxs('div', {
+    className: 'sss-panel',
+    children: [
+      jsx(Header, { prefs, store, needsYou: view.needsYou, t }),
+      jsx('div', { className: 'sss-body', children: body }),
+      notes.length > 0 && jsx('div', { className: 'sss-footer', children: notes.map(note => jsx('div', { children: note }, note)) })
+    ]
+  })
+}
+
+// ---------------------------------------------------------------------------
 // Plugin entry
 // ---------------------------------------------------------------------------
 
 export default {
-  id: 'session-status-sidebar',
+  id: ID,
   name: 'Session Status Sidebar',
-  description: 'Every chat sorted by status across agents and projects (early, not usable yet).',
+  description: 'Every chat sorted by status (needs input, errored, unread, working) across agents and projects.',
   defaultEnabled: false,
-  register() {}
+  register(ctx) {
+    ctx.i18n.register({ en: EN })
+
+    const store = createStore(ctx)
+
+    if (typeof document !== 'undefined') {
+      const style = document.createElement('style')
+      style.textContent = CSS
+      document.head.append(style)
+      ctx.onDispose(() => style.remove())
+    }
+
+    // Gateway events: track errors, and refresh the live list or the chat list soon after.
+    let cancelLive = null
+    let cancelList = null
+    const later = (cancel, queryKey, ms) => {
+      cancel?.()
+
+      return ctx.setTimeout(() => void queryClient.invalidateQueries({ queryKey }), ms)
+    }
+
+    ctx.onEvent('*', event => {
+      const previous = store.errored.get()
+      const next = nextErrored(previous, event)
+
+      if (next !== previous) {
+        store.errored.set(next)
+      }
+
+      const refresh = invalidationFor(event?.type)
+
+      if (refresh.live) {
+        cancelLive = later(cancelLive, LIVE_KEY, 300)
+      }
+
+      if (refresh.sessions) {
+        cancelList = later(cancelList, SESSIONS_KEY, 1500)
+      }
+    })
+    ctx.onDispose(() => {
+      cancelLive?.()
+      cancelList?.()
+    })
+
+    ctx.register({
+      id: 'panel',
+      area: 'panes',
+      title: ctx.i18n.t('paneTitle'),
+      data: { placement: 'right', width: '300px' },
+      render: () => jsx(Panel, { store })
+    })
+
+    return store
+  }
 }

@@ -1,0 +1,163 @@
+// Walks the panel's element tree with the stub SDK, calling every plugin
+// component. This catches identifiers used but not imported, missing
+// translation keys and crashes in each state. It does not check layout.
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { afterEach, describe, test } from 'node:test'
+
+import plugin, { buildLive, buildView, openOptions, sortRows } from '../desktop/plugin.js'
+
+const FIXTURE = JSON.parse(readFileSync(new URL('./fixtures/sessions.json', import.meta.url), 'utf8'))
+const OWNERS = {
+  'agent:local:atlas': { key: 'agent:local:atlas', label: 'Atlas', connectionId: 'local', connectionLabel: 'This device', route: null, backendProfile: 'atlas' },
+  'agent:studio-laptop:wren': {
+    key: 'agent:studio-laptop:wren',
+    label: 'Wren',
+    connectionId: 'studio-laptop',
+    connectionLabel: 'Studio laptop',
+    route: { connectionId: 'studio-laptop', mode: 'remote', profile: 'wren', targetProfile: 'wren' },
+    backendProfile: 'wren'
+  }
+}
+
+function setup() {
+  const calls = { register: [], dispose: [] }
+  const storage = new Map()
+  const ctx = {
+    register: c => (calls.register.push(c), () => undefined),
+    onEvent: () => () => undefined,
+    onDispose: fn => calls.dispose.push(fn),
+    setTimeout: () => () => undefined,
+    storage: { get: (k, f) => (storage.has(k) ? storage.get(k) : f), set: (k, v) => storage.set(k, v), remove: k => storage.delete(k) },
+    i18n: { register: () => undefined, t: k => k }
+  }
+  const store = plugin.register(ctx)
+  const pane = calls.register.find(c => c.area === 'panes')
+
+  return { store, pane, dispose: () => calls.dispose.forEach(fn => fn()) }
+}
+
+/** Render to a flat list of text and element names; throws on any component error. */
+function walk(node, out = []) {
+  if (node == null || node === false || node === true) {
+    return out
+  }
+
+  if (Array.isArray(node)) {
+    node.forEach(child => walk(child, out))
+    return out
+  }
+
+  if (typeof node === 'string' || typeof node === 'number') {
+    out.push(String(node))
+    return out
+  }
+
+  const { type, props = {} } = node
+
+  if (typeof type === 'function' && /^[A-Z]/.test(type.name) && !type.name.startsWith('Stub')) {
+    const rendered = type(props)
+
+    if (rendered === null) {
+      out.push(`<${type.name}>`)
+      walk(props.children, out)
+      for (const value of Object.values(props)) {
+        if (value && typeof value === 'object' && 'type' in value) walk(value, out)
+      }
+    } else {
+      walk(rendered, out)
+    }
+
+    return out
+  }
+
+  walk(props.children, out)
+  return out
+}
+
+function queryState({ sessions, live = { data: undefined, isError: false }, projects = { data: {} } }) {
+  globalThis.__sssUseQuery = options => {
+    const kind = options.queryKey[1]
+    const state = kind === 'sessions' ? sessions : kind === 'live' ? live : projects
+
+    return { isPending: false, isError: false, refetch: () => undefined, ...state }
+  }
+}
+
+afterEach(() => {
+  delete globalThis.__sssUseQuery
+})
+
+describe('panel render', () => {
+  test('loading state', () => {
+    const { pane, dispose } = setup()
+    const text = walk(pane.render())
+    assert.ok(text.includes('loading'))
+    assert.ok(text.includes('<SegmentedControl>'))
+    dispose()
+  })
+
+  test('error state offers a retry', () => {
+    const { pane, dispose } = setup()
+    queryState({ sessions: { isError: true } })
+    const text = walk(pane.render())
+    assert.ok(text.includes('loadError'))
+    assert.ok(text.includes('retry'))
+    dispose()
+  })
+
+  test('empty and filtered-empty states', () => {
+    const { pane, store, dispose } = setup()
+    queryState({ sessions: { data: { rows: [], agents: {}, unavailable: [] } } })
+    assert.ok(walk(pane.render()).includes('empty'))
+
+    queryState({ sessions: { data: { rows: FIXTURE, agents: OWNERS, unavailable: [] } } })
+    store.setPrefs({ buckets: [] })
+    assert.ok(walk(pane.render()).includes('emptyFiltered'))
+    dispose()
+  })
+
+  test('every mode renders rows, group headers, status labels and notes', () => {
+    const { pane, store, dispose } = setup()
+    queryState({
+      sessions: { data: { rows: FIXTURE, agents: OWNERS, unavailable: [{ connectionId: 'cloud', label: 'Old cloud box', reason: 'asleep' }] } },
+      live: { data: undefined, isError: true },
+      projects: { data: { 'garden-app': 'Garden app' } }
+    })
+
+    for (const mode of ['agents', 'sessions', 'projects']) {
+      store.setPrefs({ mode })
+      const text = walk(pane.render())
+      const rows = text.filter(item => item === '<RowButton>').length
+      assert.equal(rows, FIXTURE.length, `${mode}: one row per chat`)
+      assert.ok(text.includes('unavailable.asleep'), `${mode}: asleep note`)
+      assert.ok(text.includes('liveUnavailable'), `${mode}: live note`)
+      assert.ok(!text.some(item => /undefined/.test(item)), `${mode}: no undefined text`)
+      assert.equal(text.includes('<DisclosureCaret>'), mode !== 'sessions', `${mode}: group headers`)
+    }
+
+    store.toggleCollapsed('messaging')
+    store.setPrefs({ mode: 'agents' })
+    const collapsedRows = walk(pane.render()).filter(item => item === '<RowButton>').length
+    assert.equal(collapsedRows, FIXTURE.length - FIXTURE.filter(r => ['telegram', 'discord'].includes(r.source)).length)
+    dispose()
+  })
+})
+
+describe('buildView and openOptions', () => {
+  test('buildView counts what needs you before filtering', () => {
+    const live = buildLive(undefined, new Set(['fixture-02']), {})
+    const view = buildView(FIXTURE, live, { mode: 'sessions', buckets: ['idle'], needsYouOnly: false })
+    const needsYou = sortRows(FIXTURE, live).filter(e => ['needs-input', 'errored', 'unread'].includes(e.bucket)).length
+    assert.equal(view.needsYou, needsYou)
+    assert.ok(view.groups[0].entries.every(e => e.bucket === 'idle'))
+  })
+
+  test('openOptions: in place by default, tab with Cmd or Ctrl, route for remote agents', () => {
+    const row = { id: 's', profile: 'wren', backend_profile: 'default' }
+    assert.deepEqual(openOptions(row, OWNERS['agent:local:atlas'], {}), { intent: 'in-place', profile: 'default' })
+    assert.equal(openOptions(row, null, { metaKey: true }).intent, 'tab')
+    assert.equal(openOptions(row, null, { ctrlKey: true }).intent, 'tab')
+    assert.deepEqual(openOptions(row, OWNERS['agent:studio-laptop:wren'], undefined).route, OWNERS['agent:studio-laptop:wren'].route)
+  })
+})

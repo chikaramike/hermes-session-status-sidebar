@@ -6,6 +6,8 @@ The panel stays open while you click through it. The chat you pick opens in the 
 
 It is a community stopgap for the redesigned Chats sidebar feature request [NousResearch/hermes-agent#167238](https://github.com/NousResearch/hermes-agent/issues/167238) (Group by Agents/Sessions/Projects plus a global Status sort). It does not change the built-in Chats sidebar; desktop plugins cannot.
 
+How it came about, and what it takes to reach the plugin catalog: [Building a status sidebar for Hermes Desktop](https://mikes.blog/articles/building-a-status-sidebar-for-hermes-desktop/).
+
 <img src="docs/images/window.png" width="800" alt="Mock-up with sample data: Hermes Desktop with the Chat status panel docked on the right, listing chats from four agents by status.">
 
 *Mock-ups with sample data; agent, project and chat names are made up.*

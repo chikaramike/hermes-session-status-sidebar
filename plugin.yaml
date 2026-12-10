@@ -1,0 +1,14 @@
+name: session-status-sidebar
+manifest_version: 2
+version: 0.1.0
+description: "Hermes Desktop sidebar panel that lists every chat sorted by status: needs input (waiting on you), errored, unread, then working, across all agents and projects. A triage inbox that stays open while the chat you click opens in the workspace. Read-only. Desktop-only."
+author: "chikaramike"
+license: "MIT"
+requires_hermes: ">=1.0.0"
+tags:
+  - desktop
+  - sessions
+  - status
+  - triage
+  - sidebar
+  - attention

@@ -1,0 +1,34 @@
+# Contributing
+
+Feedback, bug reports and pull requests are welcome. The plugin is early, so please open an issue to discuss a larger change before writing it.
+
+## Ground rules
+
+These follow the Hermes plugin catalog admission rules, so the plugin can stay listed in the Marketplace.
+
+- `desktop/plugin.js` is one plain ESM file, loaded uncompiled. Write UI with `jsx()` calls, not JSX syntax.
+- Import only `@hermes/plugin-sdk`, `react` and `react/jsx-runtime`.
+- No network calls beyond the Hermes gateway (`host.request`, `host.onEvent` and the other SDK helpers). No `fetch`, `XMLHttpRequest`, `WebSocket`, `eval`, `new Function` or dynamic `import()`.
+- Stay read-only toward the gateway. Never call `approval.respond`, `clarify.respond` or `host.restartGateway`, and never write sessions.
+- Use the SDK only. Do not query core markup (`data-slot`, `data-sidebar`, `data-testid`), observe `document.body`, or call `window.hermesDesktop` directly. If a capability is missing, propose an SDK hook upstream instead.
+- Style with theme variables. Never hardcode colors.
+- English first. Other locales go through `ctx.i18n.register`.
+- Fixtures and screenshots use made-up agent and project names.
+
+## Checks
+
+Run before opening a pull request:
+
+```sh
+node --check desktop/plugin.js
+```
+
+Unit tests and CI arrive with the first working version; this section will list them.
+
+## Commits
+
+Use Conventional Commits with a scope, for example `feat(panel): add group by control` or `fix(model): rank unread above working`. Keep each commit to one logical change.
+
+## License
+
+By contributing you agree that your contributions are licensed under the MIT License.

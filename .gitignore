@@ -1,0 +1,14 @@
+# Dependencies and tooling output
+node_modules/
+coverage/
+*.log
+
+# Local and editor files
+.DS_Store
+.vscode/
+.idea/
+*.swp
+
+# Secrets never belong here
+.env
+.env.*

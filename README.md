@@ -16,9 +16,9 @@ Beta. Not yet published to the plugin catalog; install it by hand as described i
 - Status order: Needs input, Errored, Unread, Working, Draft, Idle, Status unavailable. Unread ranks above Working on purpose, which differs from the core order.
 - Filter by status, or show only chats that need you (Needs input, Errored, Unread). The count beside the filter toggles that view; it is amber only when a chat needs input or errored.
 - A "Next chat that needs me" palette command and an unbound keybind action. The command refreshes chat and live status before it picks a chat.
-- Each row's dot is core's own status dot, the same one the Chats sidebar shows. A chat the plugin sees working shows a spinner instead.
-- Clicking a row opens the chat in the center workspace (Cmd/Ctrl-click opens a new tab). The pane stays open. Right-click a row for Open, Open in new tab and, for chats on the window's connection, Pin in Chats sidebar and Color. Archive, rename and delete are not available to plugins yet; use the Chats sidebar.
-- Read-only. It never answers approvals or questions; you answer those in the chat itself.
+- Each row's dot shows the same status as its label, in the same colors as core's dots. A chat the plugin sees working shows a spinner instead. Core's own dot is not used here: it is keyed by chat id for the window's connection only, so beside the plugin's label it could disagree (for example another agent's Needs input). Core states the plugin does not track, such as a background job, delegated work or a stalled turn, are not shown.
+- Clicking a row opens the chat in the center workspace (Cmd/Ctrl-click opens a new tab). The pane stays open. Right-click a row for Open, Open in new tab and, for chats on the window's connection, Color. Core keeps the chosen color in the Desktop's own storage (on this device, not on the gateway), so it stays after the plugin is removed; clear it with "No color". Pin is not offered because core saves pins on the gateway. Archive, rename and delete are not available to plugins yet; use the Chats sidebar.
+- Read-only toward the gateway. It never answers approvals or questions (you answer those in the chat itself) and never writes sessions or config. The only change it can make is a chat color you pick from the menu, stored by core on this device.
 
 ## Where status comes from, and its limits
 
@@ -26,9 +26,9 @@ Beta. Not yet published to the plugin catalog; install it by hand as described i
 - **Main chats.** Agents' main chats (Bot Mode) are stored hidden. The plugin lists them from the active gateway's `profiles.list` and credits them to that gateway's source; when the source cannot be told, they are left out. It recognizes a main chat by the core title convention "Bot Chat"; that is a core convention, not an SDK guarantee.
 - **Live status (Needs input, Working).** For the agent open in this window, read from the gateway the window already has open (`session.active_list` through `host.request`). For every other agent on a remote (URL) connection whose chat list loaded, the plugin asks that agent's own session handler (`host.requestProfile`). For a remote connection the Desktop starts no process, and the server answers only for agents it already serves, so this never starts a stopped agent. Agents on SSH or cloud connections can be started or woken by such a request, so they are never asked and show **Status unavailable**, and the footer says so. Agents on this device are asked only when you turn on "Also read agents on this device" in the status menu (off by default); if such an agent is stopped, that starts its gateway, which also runs its bots and scheduled jobs. An agent whose live read fails is shown the same way. The stored "recently active" flag is not treated as Working. Live status matches the core Chats sidebar's behavior: core keys live status by chat id and takes ownership from each agent's stored chat list, and so does the plugin. The live list does not name each chat's agent. On Hermes 1.0.0 it holds only the open agent's live chats; older gateways could list several agents' chats, so a live chat is credited to the one agent whose loaded chats hold its id. Like core, a chat's compression lineage counts: a live status keyed to the conversation's original or an earlier segment id reaches the loaded row. Two edge cases, as in core: if two agents hold the same chat id (a copied or imported chat), those rows show Status unavailable; and an agent's copy beyond the loaded rows (the 500-created-rows cap) is not seen, so the status goes to the agent whose copy is loaded. Errors and finished turns that name an agent go to that agent; untagged ones are matched by chat id. A chat that becomes shared never turns Unread.
 - **Errored.** Only failed turns this window saw happen, on the open gateway.
-- **Unread.** The stored unread flag, plus turns the plugin saw finish on the open gateway while you were in another chat. Turns that finished while the app was closed, on another device, or on an agent whose live status is not read are missed.
+- **Unread.** The stored unread flag, plus turns the plugin saw finish while you were in another chat: on the open agent (from gateway events or polls) and on any other agent whose live status it polls (a chat that was working at one poll and is not at the next). Turns that finished while the app was closed, on another device, or on an agent whose live status is not read are missed.
 - **Incomplete lists.** If an agent cannot be reached, is asleep, or reports a store read error, the footer names it and says its list is missing or may be incomplete. It is never shown as "no chats".
-- **Polling.** Live status every 5 s while something is working or waiting, else every 15 s, one small request per polled agent; the chat list every 30 s; project names every 5 minutes. Gateway events trigger an early refresh. All polling runs through the shared Desktop query client.
+- **Polling.** Live status every 5 s while something is working or waiting, else every 15 s, one small request per polled agent; the chat list every 30 s; project names every 5 minutes. Gateway events trigger an early refresh. All polling runs through the shared Desktop query client. Sockets held open for polled remote agents are released when the pane unmounts, and otherwise within 45 s after polling stops (pane hidden or collapsed, window in the background). The next-chat command reads once and holds nothing.
 
 ## Privacy and network
 
@@ -50,7 +50,7 @@ The beta is a single file, `plugin.js`, attached to the [v0.1.0-beta release](ht
 
 Known limits in the beta:
 
-- Live status (Needs input, Working) comes from the agent open in this window and from agents on remote (URL) connections. Agents on SSH or cloud connections, and on this device unless you turn that on in the status menu, show Status unavailable in the label, while the row's dot is core's own status dot and can still show them working or unread.
+- Live status (Needs input, Working) comes from the agent open in this window and from agents on remote (URL) connections. Agents on SSH or cloud connections, and on this device unless you turn that on in the status menu, show Status unavailable.
 - If two agents hold the same chat id (a copied or imported chat), those rows show Status unavailable.
 - Each agent's list reads up to 500 created chats, so very old chats beyond that are not listed.
 - It is a beta: expect rough edges, and check a chat itself before acting on a status.
@@ -61,7 +61,7 @@ Feedback: open an issue with the [Beta feedback](https://github.com/chikaramike/
 
 - Opt-in: enable it in Settings > Plugins after installing.
 - Closing the pane with X disables the plugin; re-enable it in Settings > Plugins.
-- To roll back, disable or uninstall it there. It changes no core settings or chats, so nothing else needs undoing.
+- To roll back, disable or uninstall it there. It changes no core settings or chats. Chat colors you picked from its menu are core's and stay; clear them from the menu (or core's Chats sidebar) before removing the plugin if you do not want them.
 
 ## Compatibility
 

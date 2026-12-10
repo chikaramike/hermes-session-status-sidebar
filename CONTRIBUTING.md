@@ -26,7 +26,7 @@ npm test                     # unit tests for the model in desktop/plugin.js
 
 CI runs both on every push to `main` and every pull request.
 
-Tests live in `test/`. `test/loader.mjs` maps the three allowed imports to `test/stub-sdk.mjs`, so `desktop/plugin.js` loads under plain Node. They cover the model (ranking, sorting, grouping, filtering), data collection (routes, degraded pages, main chats), live status (open-gateway only, per-owner coverage, owner-scoped identity, unseen tracking), the store, the element tree the panel renders, and the next-chat command against a cache with React Query's `ensureQueryData`/`fetchQuery` contract. The stub does not run real React, real gateways or real reloads: pane docking, real polling and in-app behavior are checked in a running Hermes Desktop.
+Tests live in `test/`. `test/loader.mjs` maps the three allowed imports to `test/stub-sdk.mjs`, so `desktop/plugin.js` loads under plain Node. They cover the model (ranking, sorting, grouping, filtering), data collection (routes, degraded pages, main chats), live status (open gateway and polled remote agents, per-owner coverage, owner-scoped identity, unseen tracking, socket holds), the store, the element tree the panel renders, and the next-chat command against a cache with React Query's `ensureQueryData`/`fetchQuery` contract. The stub does not run real React, real gateways or real reloads: pane docking, real polling and in-app behavior are checked in a running Hermes Desktop.
 
 ## Commits
 

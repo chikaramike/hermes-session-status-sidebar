@@ -52,7 +52,8 @@ test('register adds one right-sidebar pane, one event listener and English strin
   assert.equal(panes.length, 1)
   assert.equal(panes[0].id, 'panel')
   assert.equal(panes[0].data.placement, 'right')
-  assert.equal(panes[0].data.dock, undefined)
+  assert.deepEqual(panes[0].data.dock, { pane: 'portal-overview', pos: 'center' })
+  assert.equal(panes[0].data.collapsible, true)
   assert.equal(typeof panes[0].render, 'function')
 
   assert.deepEqual(calls.onEvent.map(c => c.type), ['*'])

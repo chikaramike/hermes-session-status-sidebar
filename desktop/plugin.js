@@ -1044,7 +1044,9 @@ export default {
       id: 'panel',
       area: 'panes',
       title: ctx.i18n.t('paneTitle'),
-      data: { placement: 'right', width: '300px' },
+      // Join the right sidebar as a tab beside Overview. placement 'right' alone let the
+      // pane land in its own column in a live test; the dock hint anchors it to Overview.
+      data: { placement: 'right', collapsible: true, dock: { pane: 'portal-overview', pos: 'center' }, width: '300px' },
       render: () => jsx(Panel, { store })
     })
 

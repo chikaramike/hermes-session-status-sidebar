@@ -17,13 +17,16 @@ These follow the Hermes plugin catalog admission rules, so the plugin can stay l
 
 ## Checks
 
-Run before opening a pull request:
+Run before opening a pull request (Node 22 or newer, no install step):
 
 ```sh
-node --check desktop/plugin.js
+sh scripts/static-check.sh   # syntax, banned patterns, allowed imports
+npm test                     # unit tests for the model in desktop/plugin.js
 ```
 
-Unit tests and CI arrive with the first working version; this section will list them.
+CI runs both on every push to `main` and every pull request.
+
+Tests live in `test/`. `test/loader.mjs` maps the three allowed imports to `test/stub-sdk.mjs`, so `desktop/plugin.js` loads under plain Node. The pure functions at the top of `desktop/plugin.js` (ranking, sorting, grouping, filtering) are what the tests cover; the panel itself is checked in a running Hermes Desktop.
 
 ## Commits
 

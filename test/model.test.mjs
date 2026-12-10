@@ -5,8 +5,11 @@ import { readFileSync } from 'node:fs'
 
 import {
   compareEntries,
+  filterRows,
   groupRows,
   isMessagingRow,
+  listableRows,
+  NEEDS_YOU,
   RANK,
   STATUS_ORDER,
   sortRows,
@@ -192,5 +195,64 @@ describe('groupRows', () => {
         }
       }
     }
+  })
+})
+
+describe('listableRows', () => {
+  test('drops non-chat sources, archived and hidden rows, like core Chats plus cron', () => {
+    const rows = [
+      row({ id: 'chat' }),
+      row({ id: 'tg', source: 'telegram' }),
+      ...['acp', 'cron', 'kanban', 'oneshot', 'subagent', 'tool', 'CRON'].map(source => row({ id: `x-${source}`, source })),
+      row({ id: 'arch', archived: true }),
+      row({ id: 'hid', hidden: true })
+    ]
+    assert.deepEqual(listableRows(rows).map(r => r.id), ['chat', 'tg'])
+  })
+
+  test('keeps the first copy of a duplicated id', () => {
+    const rows = [row({ id: 'dup', title: 'first' }), row({ id: 'dup', title: 'second' }), row({ id: 'other' })]
+    assert.deepEqual(listableRows(rows).map(r => r.title ?? r.id), ['first', 'other'])
+  })
+
+  test('the fixture is all listable', () => {
+    assert.equal(listableRows(FIXTURE).length, FIXTURE.length)
+  })
+})
+
+describe('filterRows', () => {
+  const state = live({ needsInput: new Set(['fixture-01']), errored: new Set(['fixture-02']) })
+  const sorted = sortRows(FIXTURE, state)
+
+  test('Needs you means needs input, errored and unread', () => {
+    assert.deepEqual([...NEEDS_YOU].sort(), ['errored', 'needs-input', 'unread'])
+  })
+
+  test('no filter keeps everything in order', () => {
+    assert.deepEqual(filterRows(sorted, null, false), sorted)
+    assert.deepEqual(filterRows(sorted, undefined, false), sorted)
+  })
+
+  test('bucket filter accepts a Set or an array', () => {
+    const working = filterRows(sorted, new Set(['working']), false)
+    assert.ok(working.length > 0)
+    assert.ok(working.every(entry => entry.bucket === 'working'))
+    assert.deepEqual(filterRows(sorted, ['working'], false), working)
+  })
+
+  test('needsYouOnly keeps needs input, errored and unread, in order', () => {
+    const needsYou = filterRows(sorted, null, true)
+    assert.ok(needsYou.length > 0)
+    assert.ok(needsYou.every(entry => NEEDS_YOU.has(entry.bucket)))
+    assert.equal(needsYou[0].bucket, 'needs-input')
+    assert.deepEqual(needsYou, sorted.filter(entry => NEEDS_YOU.has(entry.bucket)))
+  })
+
+  test('bucket filter and needsYouOnly combine', () => {
+    assert.deepEqual(filterRows(sorted, ['working', 'unread'], true).map(entry => entry.bucket).filter(b => b !== 'unread'), [])
+  })
+
+  test('an empty bucket filter shows nothing', () => {
+    assert.deepEqual(filterRows(sorted, [], false), [])
   })
 })

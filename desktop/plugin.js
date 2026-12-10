@@ -161,6 +161,43 @@ export function groupRows(sorted, mode) {
   return [...groups.values()].sort((a, b) => a.rank - b.rank || b.latest - a.latest || a.key.localeCompare(b.key))
 }
 
+/** Sources that are not conversations: core's Chats list hides these, and cron
+ *  runs are excluded too (core shows them under Routines). */
+const NON_CHAT_SOURCES = new Set(['acp', 'cron', 'kanban', 'oneshot', 'subagent', 'tool'])
+
+/**
+ * Rows worth listing: conversations only, not archived or hidden, first copy
+ * of each id. Keeps the input order.
+ */
+export function listableRows(rows) {
+  const seen = new Set()
+
+  return rows.filter(row => {
+    if (NON_CHAT_SOURCES.has(normalizeSource(row.source)) || row.archived || row.hidden || seen.has(row.id)) {
+      return false
+    }
+
+    seen.add(row.id)
+
+    return true
+  })
+}
+
+/** The buckets that want the user's attention. */
+export const NEEDS_YOU = new Set(['needs-input', 'errored', 'unread'])
+
+/**
+ * Filter sorted entries by status, keeping order.
+ * @param {{ bucket: string }[]} entries
+ * @param {Iterable<string> | null | undefined} buckets  Allowed buckets; null or undefined allows all.
+ * @param {boolean} needsYouOnly  Keep only Needs input, Errored and Unread.
+ */
+export function filterRows(entries, buckets, needsYouOnly) {
+  const allowed = buckets == null ? null : new Set(buckets)
+
+  return entries.filter(entry => (!allowed || allowed.has(entry.bucket)) && (!needsYouOnly || NEEDS_YOU.has(entry.bucket)))
+}
+
 // ---------------------------------------------------------------------------
 // Plugin entry
 // ---------------------------------------------------------------------------

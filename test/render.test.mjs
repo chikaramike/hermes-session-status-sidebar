@@ -72,6 +72,10 @@ function walk(node, out = []) {
     return out
   }
 
+  if (props.className === "sss-dot") {
+    out.push(`dot:${props["data-bucket"]}`)
+  }
+
   walk(props.children, out)
   return out
 }
@@ -160,5 +164,14 @@ describe('buildView and openOptions', () => {
     assert.equal(openOptions(row, null, { metaKey: true }).intent, 'tab')
     assert.equal(openOptions(row, null, { ctrlKey: true }).intent, 'tab')
     assert.deepEqual(openOptions(row, OWNERS['agent:studio-laptop:wren'], undefined).route, OWNERS['agent:studio-laptop:wren'].route)
+  })
+})
+
+describe('status filter menu', () => {
+  test('shows a color dot for each status, in status order', () => {
+    const { pane, dispose } = setup()
+    const dots = walk(pane.render()).filter(item => item.startsWith('dot:'))
+    assert.deepEqual(dots, ['dot:needs-input', 'dot:errored', 'dot:unread', 'dot:working', 'dot:draft', 'dot:idle'])
+    dispose()
   })
 })

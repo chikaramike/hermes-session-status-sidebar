@@ -762,6 +762,12 @@ const CSS = `
 .sss-header-row{display:flex;align-items:center;gap:6px;min-width:0}
 .sss-switch{display:flex;align-items:center;gap:6px;margin-left:auto;cursor:pointer;color:var(--ui-text-secondary);font-size:11px;white-space:nowrap}
 .sss-filter-item{display:flex;align-items:center;gap:6px}
+.sss-dot{flex-shrink:0;width:8px;height:8px;border-radius:9999px;background:var(--ui-text-quaternary)}
+.sss-dot[data-bucket=needs-input]{background:var(--portal-status-attention,var(--ui-status-warning))}
+.sss-dot[data-bucket=errored]{background:var(--portal-text-danger,var(--dt-destructive))}
+.sss-dot[data-bucket=unread]{background:var(--ui-success)}
+.sss-dot[data-bucket=working]{background:var(--ui-accent)}
+.sss-dot[data-bucket=draft]{background:transparent;border:1px solid var(--ui-text-quaternary)}
 .sss-body{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:4px}
 .sss-note{display:flex;align-items:center;gap:6px;padding:12px 8px;color:var(--ui-text-tertiary)}
 .sss-group+.sss-group{margin-top:4px}
@@ -861,6 +867,7 @@ function StatusFilter({ prefs, store, t }) {
                 },
                 children: [
                   jsx(Codicon, { name: 'check', style: { visibility: selected.has(bucket) ? 'visible' : 'hidden' } }),
+                  jsx('span', { className: 'sss-dot', 'data-bucket': bucket, 'aria-hidden': true }),
                   jsx('span', { children: t(`status.${bucket}`) })
                 ]
               },

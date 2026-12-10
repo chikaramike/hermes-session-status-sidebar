@@ -5,6 +5,7 @@ import {
   buildLive,
   collectLive,
   liveRoutes,
+  nextUnseen,
   invalidationFor,
   nextErrored,
   parseActiveList,
@@ -185,5 +186,37 @@ describe('stored activity flag vs live status', () => {
 
   test('without live status, the stored flag is the fallback', () => {
     assert.equal(statusBucket(row, buildLive(undefined, new Set(), {})), 'working')
+  })
+})
+
+describe('nextUnseen (plugin-tracked finished, unseen)', () => {
+  const active = (working = [], waiting = []) => parseActiveList({
+    sessions: [...working.map(id => ({ id: `rt-${id}`, session_key: id, status: 'working' })), ...waiting.map(id => ({ id: `rt-${id}`, session_key: id, status: 'waiting' }))]
+  })
+
+  test('a chat that stops working while you are elsewhere becomes unseen', () => {
+    const next = nextUnseen(new Set(), active(['a', 'b']), active(['b']), 'other')
+    assert.deepEqual([...next], ['a'])
+  })
+
+  test('not when it is the chat you are in, and not on the first poll', () => {
+    assert.equal(nextUnseen(new Set(), active(['a']), active([]), 'a').size, 0)
+    assert.equal(nextUnseen(new Set(), undefined, active([]), null).size, 0)
+  })
+
+  test('a waiting chat that resumes is not unseen (you answered it)', () => {
+    assert.equal(nextUnseen(new Set(), active([], ['a']), active([]), 'other').size, 0)
+  })
+
+  test('working again or focused clears it; unchanged returns the same set', () => {
+    const unseen = new Set(['a', 'b'])
+    assert.deepEqual([...nextUnseen(unseen, active([]), active(['a']), 'b')], [])
+    assert.equal(nextUnseen(unseen, active([]), active([]), 'other'), unseen)
+  })
+
+  test('statusBucket reads unseen as Unread, above Working', () => {
+    const live = buildLive(active([]), new Set(), {}, new Set(['x']))
+    assert.equal(statusBucket({ id: 'x', message_count: 3 }, live), 'unread')
+    assert.equal(statusBucket({ id: 'y', message_count: 3 }, live), 'idle')
   })
 })

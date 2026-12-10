@@ -67,7 +67,8 @@ export function statusBucket(row, live) {
     return 'errored'
   }
 
-  if (row.unread) {
+  // Unread: the stored server flag, or a turn the plugin saw finish while you were elsewhere.
+  if (row.unread || has(state.unseen, row.id)) {
     return 'unread'
   }
 
@@ -492,7 +493,7 @@ export function nextErrored(errored, event) {
 const toStored = (active, runtimeId) => active?.byRuntime?.[runtimeId] ?? runtimeId
 
 /** The live sets `statusBucket` reads, keyed by stored session id. */
-export function buildLive(active, erroredRuntime, busyBySession) {
+export function buildLive(active, erroredRuntime, busyBySession, unseen) {
   const busy = new Set(active?.working ?? [])
 
   for (const [runtimeId, isBusy] of Object.entries(busyBySession || {})) {
@@ -503,10 +504,40 @@ export function buildLive(active, erroredRuntime, busyBySession) {
 
   return {
     known: Boolean(active),
+    unseen: new Set(unseen || []),
     needsInput: new Set(active?.waiting ?? []),
     errored: new Set([...(erroredRuntime || [])].map(runtimeId => toStored(active, runtimeId))),
     busy
   }
+}
+
+/**
+ * Finished, unseen chats the plugin tracks itself. Core's green "finished,
+ * unread" dot lives in browser state the SDK cannot read, so mirror its rule:
+ * a chat that was working at the last poll and no longer is, while you are in
+ * another chat, becomes unseen. A chat that was only waiting does not (you
+ * answered it). Working again, or focused, clears it.
+ * Returns the same Set when nothing changed.
+ */
+export function nextUnseen(unseen, previousActive, active, focusedId) {
+  const next = new Set(unseen)
+  const running = new Set([...(active?.working ?? []), ...(active?.waiting ?? [])])
+
+  for (const id of previousActive?.working ?? []) {
+    if (!running.has(id) && id !== focusedId) {
+      next.add(id)
+    }
+  }
+
+  for (const id of running) {
+    next.delete(id)
+  }
+
+  if (focusedId) {
+    next.delete(focusedId)
+  }
+
+  return next.size === unseen.size && [...next].every(id => unseen.has(id)) ? unseen : next
 }
 
 /** Poll the live list faster while something is working or waiting. */
@@ -629,6 +660,8 @@ export function openOptions(row, owner, event) {
 }
 
 const PREFS_KEY = 'prefs.v1'
+const UNSEEN_KEY = 'unseen.v1'
+const UNSEEN_MAX = 200
 const COLLAPSED_KEY = 'collapsed.v1'
 
 function createStore(ctx) {
@@ -636,11 +669,43 @@ function createStore(ctx) {
   const prefs = atom(normalizePrefs(ctx.storage.get(PREFS_KEY, null)))
   const collapsed = atom(savedCollapsed && typeof savedCollapsed === 'object' && !Array.isArray(savedCollapsed) ? savedCollapsed : {})
   const errored = atom(new Set())
+  const savedUnseen = ctx.storage.get(UNSEEN_KEY, [])
+  const unseen = atom(new Set(Array.isArray(savedUnseen) ? savedUnseen.filter(id => typeof id === 'string') : []))
+  let lastActive = null
+
+  const setUnseen = next => {
+    if (next !== unseen.get()) {
+      unseen.set(next)
+      ctx.storage.set(UNSEEN_KEY, [...next].slice(-UNSEEN_MAX))
+    }
+  }
 
   return {
     prefs,
     collapsed,
     errored,
+    unseen,
+    /** Feed each live poll: chats that stopped working while you were elsewhere become unseen. */
+    observeLive(active, focusedId) {
+      setUnseen(nextUnseen(unseen.get(), lastActive, active, focusedId))
+      lastActive = active
+    },
+    /** A finished turn (message.complete) for a chat you are not in. */
+    markFinished(runtimeId, focusedId) {
+      const stored = lastActive?.byRuntime?.[runtimeId]
+
+      if (stored && stored !== focusedId && !unseen.get().has(stored)) {
+        setUnseen(new Set(unseen.get()).add(stored))
+      }
+    },
+    /** Opening a chat clears it. */
+    clearSeen(id) {
+      if (id && unseen.get().has(id)) {
+        const next = new Set(unseen.get())
+        next.delete(id)
+        setUnseen(next)
+      }
+    },
     setPrefs(patch) {
       const next = normalizePrefs({ ...prefs.get(), ...patch })
       prefs.set(next)
@@ -806,10 +871,17 @@ function useSessions() {
   return useQuery({ queryKey: SESSIONS_KEY, queryFn: loadSessions, staleTime: 10000, refetchInterval: 30000 })
 }
 
-function useLive() {
+const focusedStoredId = () => host.state.focusedStoredSessionId?.get?.() ?? null
+
+function useLive(store) {
   return useQuery({
     queryKey: LIVE_KEY,
-    queryFn: loadLive,
+    queryFn: async () => {
+      const active = await loadLive()
+      store.observeLive(active, focusedStoredId())
+
+      return active
+    },
     staleTime: 2000,
     retry: false,
     refetchInterval: query => pollInterval(query.state.data)
@@ -994,13 +1066,14 @@ function Panel({ store }) {
   const prefs = useValue(store.prefs)
   const collapsed = useValue(store.collapsed)
   const erroredRuntime = useValue(store.errored)
+  const unseen = useValue(store.unseen)
   const busyBySession = useValue(host.state.busyBySession)
   const currentId = useValue(host.state.focusedStoredSessionId)
   const sessions = useSessions()
-  const live = useLive()
+  const live = useLive(store)
   const owners = sessions.data?.agents ?? {}
   const projectNames = useProjectNames(owners).data ?? {}
-  const view = buildView(sessions.data?.rows ?? [], buildLive(live.data, erroredRuntime, busyBySession), prefs)
+  const view = buildView(sessions.data?.rows ?? [], buildLive(live.data, erroredRuntime, busyBySession, unseen), prefs)
 
   let body
 
@@ -1048,7 +1121,7 @@ async function openNextNeedsYou(store, t) {
       active = undefined
     }
 
-    const live = buildLive(active, store.errored.get(), host.state.busyBySession.get())
+    const live = buildLive(active, store.errored.get(), host.state.busyBySession.get(), store.unseen.get())
     const view = buildView(sessions?.rows ?? [], live, DEFAULT_PREFS)
     const next = nextNeedsYou(view.sorted, host.state.focusedStoredSessionId.get())
 
@@ -1094,7 +1167,18 @@ export default {
       return ctx.setTimeout(() => void queryClient.invalidateQueries({ queryKey }), ms)
     }
 
+    // Opening a chat marks it seen.
+    const focus = host.state.focusedStoredSessionId
+
+    if (focus && typeof focus.subscribe === 'function') {
+      ctx.onDispose(focus.subscribe(id => store.clearSeen(id)))
+    }
+
     ctx.onEvent('*', event => {
+      if (event?.type === 'message.complete' && typeof event.session_id === 'string') {
+        store.markFinished(event.session_id, focusedStoredId())
+      }
+
       const previous = store.errored.get()
       const next = nextErrored(previous, event)
 

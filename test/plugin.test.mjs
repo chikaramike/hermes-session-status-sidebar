@@ -150,3 +150,26 @@ test('the next-chat command opens the most urgent chat, or says nothing needs yo
     Object.assign(host, saved)
   }
 })
+
+test('unseen chats persist, come from live edges and finished turns, and clear on focus', async () => {
+  const { host } = await import('@hermes/plugin-sdk')
+  const { ctx, calls, storage } = fakeCtx()
+  storage.set('unseen.v1', ['old', 42])
+  const store = plugin.register(ctx)
+  assert.deepEqual([...store.unseen.get()], ['old'])
+
+  const live = (working, map = {}) => ({ byRuntime: map, waiting: new Set(), working: new Set(working) })
+  store.observeLive(live(['a'], { 'rt-a': 'a', 'rt-b': 'b' }), 'other')
+  store.observeLive(live([], { 'rt-a': 'a', 'rt-b': 'b' }), 'other')
+  assert.deepEqual([...store.unseen.get()].sort(), ['a', 'old'])
+
+  calls.onEvent[0].listener({ type: 'message.complete', session_id: 'rt-b' })
+  assert.deepEqual([...store.unseen.get()].sort(), ['a', 'b', 'old'])
+  assert.deepEqual([...storage.get('unseen.v1')].sort(), ['a', 'b', 'old'])
+
+  host.state.focusedStoredSessionId.set('a')
+  assert.deepEqual([...store.unseen.get()].sort(), ['b', 'old'])
+  host.state.focusedStoredSessionId.set(null)
+
+  for (const dispose of calls.dispose) dispose()
+})

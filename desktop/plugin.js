@@ -45,7 +45,7 @@ const ID = 'session-status-sidebar'
 
 /** Status buckets, most urgent first. Unread ranks above Working on purpose
  *  (the issue's order), which differs from core's order. */
-export const STATUS_ORDER = Object.freeze(['needs-input', 'errored', 'unread', 'working', 'unknown', 'draft', 'idle'])
+export const STATUS_ORDER = Object.freeze(['needs-input', 'errored', 'unread', 'working', 'draft', 'idle', 'unknown'])
 
 export const RANK = Object.freeze(Object.fromEntries(STATUS_ORDER.map((bucket, index) => [bucket, index])))
 

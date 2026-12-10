@@ -1,6 +1,6 @@
 # Session Status Sidebar
 
-A Hermes Desktop plugin that lists your chats from all agents and projects in one panel, sorted by status: Needs input, Errored, Unread, Working, Status unavailable, Draft, Idle. It helps a chat that is waiting on you surface above working chats in other projects, within the limits described below.
+A Hermes Desktop plugin that lists your chats from all agents and projects in one panel, sorted by status: Needs input, Errored, Unread, Working, Draft, Idle, Status unavailable. It helps a chat that is waiting on you surface above working chats in other projects, within the limits described below.
 
 The panel stays open while you click through it. The chat you pick opens in the center workspace.
 
@@ -13,7 +13,7 @@ Beta. Not yet published to the plugin catalog; install it by hand as described i
 ## What it does
 
 - A right-sidebar pane, docked as a tab beside Overview, available next to the chat view. Group by Agents (default), Sessions (flat list) or Projects; the choice is remembered.
-- Status order: Needs input, Errored, Unread, Working, Status unavailable, Draft, Idle. Unread ranks above Working on purpose, which differs from the core order.
+- Status order: Needs input, Errored, Unread, Working, Draft, Idle, Status unavailable. Unread ranks above Working on purpose, which differs from the core order.
 - Filter by status, or show only chats that need you (Needs input, Errored, Unread). The count beside the filter toggles that view; it is amber only when a chat needs input or errored.
 - A "Next chat that needs me" palette command and an unbound keybind action. The command refreshes chat and live status before it picks a chat.
 - Each row's dot is core's own status dot, the same one the Chats sidebar shows. A chat the plugin sees working shows a spinner instead.

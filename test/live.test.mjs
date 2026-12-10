@@ -176,10 +176,10 @@ describe('per-owner coverage (B2)', () => {
     assert.equal(statusBucket(row('recent', 'atlas', 'local', { is_active: true }), live), 'idle')
   })
 
-  test('unknown ranks below Working and above Draft and Idle', () => {
+  test('unknown ranks last, below Draft and Idle', () => {
     const live = buildLive(P({ sessions: [{ id: 'rt', session_key: 'busy', status: 'working' }] }, ATLAS), new Set(), {})
     const sorted = sortRows([row('idle-a'), row('w', 'wren'), row('busy'), row('draft', 'atlas', 'local', { message_count: 0 })], live)
-    assert.deepEqual(sorted.map(entry => entry.bucket), ['working', 'unknown', 'draft', 'idle'])
+    assert.deepEqual(sorted.map(entry => entry.bucket), ['working', 'draft', 'idle', 'unknown'])
   })
 })
 

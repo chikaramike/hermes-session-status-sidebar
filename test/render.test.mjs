@@ -174,7 +174,7 @@ describe('status filter menu', () => {
   test('shows a color dot for each status, in status order', () => {
     const { pane, dispose } = setup()
     const dots = walk(pane.render()).filter(item => item.startsWith('dot:'))
-    assert.deepEqual(dots, ['dot:needs-input', 'dot:errored', 'dot:unread', 'dot:working', 'dot:unknown', 'dot:draft', 'dot:idle'])
+    assert.deepEqual(dots, ['dot:needs-input', 'dot:errored', 'dot:unread', 'dot:working', 'dot:draft', 'dot:idle', 'dot:unknown'])
     dispose()
   })
 })

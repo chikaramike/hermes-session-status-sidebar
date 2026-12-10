@@ -49,7 +49,7 @@ const row = (over = {}) => ({
 
 describe('statusBucket and RANK', () => {
   test('RANK follows the issue order, Unread above Working', () => {
-    assert.deepEqual(STATUS_ORDER, ['needs-input', 'errored', 'unread', 'working', 'unknown', 'draft', 'idle'])
+    assert.deepEqual(STATUS_ORDER, ['needs-input', 'errored', 'unread', 'working', 'draft', 'idle', 'unknown'])
     assert.deepEqual(
       Object.keys(RANK).sort((a, b) => RANK[a] - RANK[b]),
       STATUS_ORDER

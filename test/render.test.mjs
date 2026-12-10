@@ -197,3 +197,33 @@ describe('main chat rows', () => {
     dispose()
   })
 })
+
+describe('row lead', () => {
+  test("a chat the plugin saw working spins; every other row shows core's status dot", () => {
+    const { pane, dispose } = setup()
+    const chat = (id, n = 3) => ({ id, title: id, message_count: n, profile: 'atlas', connection_id: 'local', source: 'desktop', last_active: 5 })
+    queryState({
+      sessions: { data: { rows: [chat('busy'), chat('quiet'), chat('draft', 0)], agents: OWNERS, unavailable: [] } },
+      live: {
+        data: {
+          byRuntime: {},
+          waiting: new Set(),
+          working: new Set(['local\natlas\nbusy']),
+          covered: new Set(['agent:local:atlas']),
+          failed: new Map(),
+          ambiguous: new Set()
+        }
+      }
+    })
+    const text = walk(pane.render())
+    const rowStart = text.indexOf('<RowButton>')
+    // The walker visits a lone element child twice (as children and as a prop), so collapse repeats.
+    const leads = text
+      .slice(rowStart)
+      .filter(item => item === '<GlyphSpinner>' || item === '<SessionStatusDot>' || item === '<RowButton>')
+      .filter((item, index, all) => item !== '<RowButton>' && item !== all[index - 1])
+    assert.equal(text.filter(item => item === '<RowButton>').length, 2)
+    assert.deepEqual(leads, ['<GlyphSpinner>', '<SessionStatusDot>'])
+    dispose()
+  })
+})

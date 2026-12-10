@@ -29,6 +29,7 @@ import {
   RowButton,
   SegmentedControl,
   SessionStatusDot,
+  SidebarRowLead,
   Switch,
   usePluginI18n,
   useQuery,
@@ -1212,6 +1213,7 @@ const CSS = `
 .sss-row-title,.sss-row-meta{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sss-row-title{color:var(--ui-text-primary)}
 .sss-row-meta{font-size:11px;color:var(--ui-text-quaternary)}
+.sss-spin{color:var(--ui-accent);font-size:0.75rem}
 .sss-row-status{flex-shrink:0;font-size:11px;color:var(--ui-text-tertiary)}
 .sss-row[data-bucket=needs-input] .sss-row-status,.sss-row[data-bucket=errored] .sss-row-status{color:var(--ui-text-primary);font-weight:600}
 .sss-footer{display:flex;flex-direction:column;gap:2px;padding:6px 8px;border-top:1px solid var(--ui-stroke-secondary);font-size:11px;color:var(--ui-text-quaternary)}
@@ -1383,7 +1385,14 @@ function Row({ entry, owner, projectName, showAgent, showProject, current, t }) 
     title,
     onClick: event => void openRow(row, owner, event, t),
     children: [
-      jsx(SessionStatusDot, { storedSessionId: row.id, session: row }),
+      // Core's own status dot (the SDK's one status primitive, keyed by stored id), so the dot
+      // always matches the Chats sidebar. A chat the plugin saw working spins instead.
+      jsx(SidebarRowLead, {
+        children:
+          bucket === 'working'
+            ? jsx(GlyphSpinner, { ariaLabel: t('status.working'), className: 'sss-spin' })
+            : jsx(SessionStatusDot, { storedSessionId: row.id, session: row })
+      }),
       jsxs('span', {
         className: 'sss-row-text',
         children: [jsx('span', { className: 'sss-row-title', children: title }), meta && jsx('span', { className: 'sss-row-meta', children: meta })]

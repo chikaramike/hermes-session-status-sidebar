@@ -92,6 +92,7 @@ export const GlyphSpinner = component('GlyphSpinner')
 export const RowButton = component('RowButton')
 export const SegmentedControl = component('SegmentedControl')
 export const SessionStatusDot = component('SessionStatusDot')
+export const SidebarRowLead = component('SidebarRowLead')
 export const Switch = component('Switch')
 
 export const useCallback = fn => fn

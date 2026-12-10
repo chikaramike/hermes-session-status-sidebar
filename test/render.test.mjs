@@ -227,3 +227,53 @@ describe('row lead', () => {
     dispose()
   })
 })
+
+describe('needs-you count badge', () => {
+  const chat = (id, extra = {}) => ({ id, title: id, message_count: 3, profile: 'atlas', connection_id: 'local', source: 'desktop', last_active: 5, ...extra })
+  const covered = { data: { byRuntime: {}, waiting: new Set(), working: new Set(), covered: new Set(['agent:local:atlas']), failed: new Map(), ambiguous: new Set() } }
+
+  /** Find the first element whose props match `test`, walking props.children only. */
+  function find(node, test) {
+    if (!node || typeof node !== 'object') return null
+    if (Array.isArray(node)) {
+      for (const child of node) {
+        const hit = find(child, test)
+        if (hit) return hit
+      }
+      return null
+    }
+    if (node.props && test(node)) return node
+    if (typeof node.type === 'function' && /^[A-Z]/.test(node.type.name) && node.type.name !== 'Badge') {
+      const rendered = node.type(node.props || {})
+      if (rendered) return find(rendered, test)
+    }
+    return find(node.props?.children, test)
+  }
+
+  test('Unread only: neutral, singular tooltip, click toggles Needs you only', () => {
+    const { pane, store, dispose } = setup()
+    queryState({ sessions: { data: { rows: [chat('u', { unread: true }), chat('q')], agents: OWNERS, unavailable: [] } }, live: covered })
+    const badge = find(pane.render(), node => node.type?.name === 'Badge')
+    assert.equal(badge.props.variant, 'muted')
+    const button = badge.props.children
+    assert.equal(button.type, 'button')
+    assert.equal(button.props.title, 'needsYouCount')
+    assert.equal(store.prefs.get().needsYouOnly, false)
+    button.props.onClick()
+    assert.equal(store.prefs.get().needsYouOnly, true)
+    dispose()
+  })
+
+  test('Needs input makes it amber', () => {
+    const { pane, dispose } = setup()
+    const waiting = { data: { ...covered.data, waiting: new Set(['local\natlas\nw']) } }
+    queryState({ sessions: { data: { rows: [chat('w'), chat('u', { unread: true })], agents: OWNERS, unavailable: [] } }, live: waiting })
+    assert.equal(find(pane.render(), node => node.type?.name === 'Badge').props.variant, 'warn')
+    dispose()
+  })
+
+  test('tooltip text is singular for one chat', async () => {
+    const source = (await import('node:fs')).readFileSync(new URL('../desktop/plugin.js', import.meta.url), 'utf8')
+    assert.match(source, /count === 1 \? '1 chat needs you\./)
+  })
+})

@@ -950,6 +950,8 @@ export function buildView(rows, live, prefs) {
   return {
     total: sorted.length,
     needsYou: sorted.filter(entry => NEEDS_YOU.has(entry.bucket)).length,
+    // Needs input or Errored: the only counts that earn the amber "act now" tone.
+    urgent: sorted.filter(entry => entry.bucket === 'needs-input' || entry.bucket === 'errored').length,
     sorted,
     groups: groupRows(filtered, prefs.mode)
   }
@@ -1111,7 +1113,7 @@ const EN = {
     reset: 'Show all statuses',
     needsYou: 'Needs you only'
   },
-  needsYouCount: count => `${count} chats need you`,
+  needsYouCount: count => (count === 1 ? '1 chat needs you. Click to show only chats that need you.' : `${count} chats need you. Click to show only chats that need you.`),
   loading: 'Loading chats',
   loadError: 'Could not load chats.',
   retry: 'Try again',
@@ -1159,7 +1161,7 @@ const JA = {
     reset: 'すべての状態を表示',
     needsYou: '要対応のみ'
   },
-  needsYouCount: count => `要対応のチャット ${count} 件`,
+  needsYouCount: count => `要対応のチャット ${count} 件。クリックで要対応のみ表示します。`,
   loading: 'チャットを読み込み中',
   loadError: 'チャットを読み込めませんでした。',
   retry: '再試行',
@@ -1213,6 +1215,7 @@ const CSS = `
 .sss-row-title,.sss-row-meta{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sss-row-title{color:var(--ui-text-primary)}
 .sss-row-meta{font-size:11px;color:var(--ui-text-quaternary)}
+.sss-count{cursor:pointer;border:0}
 .sss-spin{color:var(--ui-accent);font-size:0.75rem}
 .sss-row-status{flex-shrink:0;font-size:11px;color:var(--ui-text-tertiary)}
 .sss-row[data-bucket=needs-input] .sss-row-status,.sss-row[data-bucket=errored] .sss-row-status{color:var(--ui-text-primary);font-weight:600}
@@ -1338,7 +1341,7 @@ function StatusFilter({ prefs, store, t }) {
   })
 }
 
-function Header({ prefs, store, needsYou, t }) {
+function Header({ prefs, store, needsYou, urgent = 0, t }) {
   return jsxs('div', {
     className: 'sss-header',
     // No inner title: the tab already names the panel.
@@ -1353,7 +1356,22 @@ function Header({ prefs, store, needsYou, t }) {
         className: 'sss-header-row',
         children: [
           jsx(StatusFilter, { prefs, store, t }),
-          needsYou > 0 && jsx(Badge, { variant: 'warn', size: 'xs', title: t('needsYouCount', needsYou), children: String(needsYou) }),
+          // Clicking the count toggles "Needs you only". Amber only when something needs input or
+          // errored; Unread alone stays neutral.
+          needsYou > 0 &&
+            jsx(Badge, {
+              asChild: true,
+              variant: urgent > 0 ? 'warn' : 'muted',
+              size: 'xs',
+              children: jsx('button', {
+                type: 'button',
+                className: 'sss-count',
+                title: t('needsYouCount', needsYou),
+                'aria-pressed': prefs.needsYouOnly,
+                onClick: () => store.setPrefs({ needsYouOnly: !prefs.needsYouOnly }),
+                children: String(needsYou)
+              })
+            }),
           jsxs('label', {
             className: 'sss-switch',
             children: [
@@ -1490,7 +1508,7 @@ function Panel({ store }) {
   return jsxs('div', {
     className: 'sss-panel',
     children: [
-      jsx(Header, { prefs, store, needsYou: view.needsYou, t }),
+      jsx(Header, { prefs, store, needsYou: view.needsYou, urgent: view.urgent, t }),
       jsx('div', { className: 'sss-body', children: body }),
       notes.length > 0 && jsx('div', { className: 'sss-footer', children: notes.map(note => jsx('div', { children: note }, note)) })
     ]

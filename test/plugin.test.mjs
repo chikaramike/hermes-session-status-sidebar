@@ -87,21 +87,22 @@ test('an error event from the open gateway marks the session errored, scoped to 
     const store = plugin.register(ctx)
     const listener = calls.onEvent[0].listener
 
+    // Untagged: kept by runtime id and attributed through the live list, like core.
     listener({ type: 'error', session_id: 'rt-1' })
-    assert.deepEqual([...store.errored.get()], ['agent:local:atlas\nrt-1'])
+    assert.deepEqual([...store.errored.get()], ['rt-1'])
     listener({ type: 'message.start', session_id: 'rt-1' })
     assert.deepEqual([...store.errored.get()], [])
 
-    // Tagged for the open owner: accepted. Tagged for another source, or partly tagged: ignored.
+    // Tagged for a roster owner: qualified with it. Another source or an unknown profile: ignored.
     listener({ type: 'error', session_id: 'rt-2', connectionId: 'local', profile: 'atlas' })
     listener({ type: 'error', session_id: 'rt-3', connectionId: 'studio', profile: 'default' })
-    listener({ type: 'error', session_id: 'rt-4', profile: 'atlas' })
+    listener({ type: 'error', session_id: 'rt-4', profile: 'nobody' })
     assert.deepEqual([...store.errored.get()], ['agent:local:atlas\nrt-2'])
 
     for (const dispose of calls.dispose) dispose()
   }))
 
-test('untagged events on a gateway that may serve several agents change nothing', async () => {
+test('a tagged event for another local agent is qualified with that agent', async () => {
   const { host, queryClient } = await import('@hermes/plugin-sdk')
   const savedState = host.state
   const savedData = queryClient.getQueryData(SESSIONS_KEY)
@@ -112,10 +113,8 @@ test('untagged events on a gateway that may serve several agents change nothing'
   try {
     const { ctx, calls } = fakeCtx()
     const store = plugin.register(ctx)
-    calls.onEvent[0].listener({ type: 'error', session_id: 'rt-1' })
-    assert.equal(store.errored.get().size, 0)
-    calls.onEvent[0].listener({ type: 'error', session_id: 'rt-2', connectionId: 'local', profile: 'atlas' })
-    assert.deepEqual([...store.errored.get()], ['agent:local:atlas\nrt-2'])
+    calls.onEvent[0].listener({ type: 'error', session_id: 'rt-1', connectionId: 'local', profile: 'wren' })
+    assert.deepEqual([...store.errored.get()], ['agent:local:wren\nrt-1'])
     for (const dispose of calls.dispose) dispose()
   } finally {
     host.state = savedState

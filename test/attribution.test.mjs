@@ -9,12 +9,11 @@ import {
   buildLive,
   collectLive,
   collectSessions,
-  eventFromOwner,
+  eventOwner,
   nextErrored,
   nextUnseen,
   parseActiveList,
   scopedKey,
-  servesSingleProfile,
   statusBucket
 } from '../desktop/plugin.js'
 
@@ -30,79 +29,88 @@ const row = (id, profile = 'atlas', connectionId = 'local', over = {}) => ({ id,
 const K = (id, profile = 'atlas', connectionId = 'local') => scopedKey(connectionId, profile, id)
 const bucket = (r, active, errored = new Set()) => statusBucket(r, buildLive(active, errored, {}))
 
-describe('R1: fail-closed attribution (installed wire shape)', () => {
-  const OWNERS_MULTI = { [ATLAS.key]: ATLAS, 'agent:local:wren': owner('local', 'wren'), [STUDIO.key]: STUDIO }
-  const OWNERS_SINGLE = { [ATLAS.key]: ATLAS, [STUDIO.key]: STUDIO }
+describe('R1: parity with core (attribute by chat id; shared ids unavailable)', () => {
+  const WREN = owner('local', 'wren')
+  const OWNERS = { [ATLAS.key]: ATLAS, [WREN.key]: WREN, [STUDIO.key]: STUDIO }
+  const parse = (result, rows) => parseActiveList(result, ATLAS, { owners: OWNERS, rows })
 
   test('the fixture has the installed shape: no profile field', () => {
     assert.equal(INSTALLED.sessions[0].session_key, 'same-id')
     assert.equal('profile' in INSTALLED.sessions[0], false)
   })
 
-  test('servesSingleProfile: only one roster agent on the owner\'s connection', () => {
-    assert.equal(servesSingleProfile(OWNERS_SINGLE, ATLAS), true)
-    assert.equal(servesSingleProfile(OWNERS_MULTI, ATLAS), false)
-    assert.equal(servesSingleProfile(OWNERS_MULTI, STUDIO), true)
-    assert.equal(servesSingleProfile(OWNERS_MULTI, null), false)
+  test('an id exactly one collected owner holds is attributed to that owner', () => {
+    assert.equal(bucket(row('same-id'), parse(INSTALLED, [row('same-id')])), 'needs-input')
+    // A multiplexed gateway: wren's live chat shows on wren's row, as in core.
+    const active = parse(INSTALLED, [row('same-id', 'wren'), row('mine')])
+    assert.equal(bucket(row('same-id', 'wren'), active), 'needs-input')
+    assert.equal(bucket(row('mine'), active), 'idle')
   })
 
-  test('capped inventory: only atlas holds the id in collected rows, yet the unlabelled item is not atlas\'s (Evaluator R1 probe)', async () => {
-    // wren's copy is beyond the cap, hidden or unreadable: the sample cannot prove ownership.
-    const active = await collectLive({ request: async () => INSTALLED }, ATLAS, { singleProfile: servesSingleProfile(OWNERS_MULTI, ATLAS) })
+  test('an id two collected owners share is Status unavailable for both, never Needs input', () => {
+    const rows = [row('same-id'), row('same-id', 'wren')]
+    const active = parse(INSTALLED, rows)
     assert.equal(active.waiting.size, 0)
-    assert.equal(bucket(row('same-id'), active), 'unknown')
-    assert.notEqual(bucket(row('same-id'), active), 'needs-input')
+    assert.equal(bucket(rows[0], active), 'unknown')
+    assert.equal(bucket(rows[1], active), 'unknown')
   })
 
-  test('multiplexed: every unlabelled item is ambiguous; ids not listed are idle', () => {
-    const active = parseActiveList(INSTALLED, ATLAS, { singleProfile: false })
-    assert.deepEqual([...active.ambiguous], [K('same-id')])
-    assert.equal(bucket(row('same-id'), active), 'unknown')
-    assert.equal(bucket(row('other'), active), 'idle')
-    assert.equal(bucket(row('same-id', 'wren'), active), 'unknown', 'wren is not covered')
-  })
-
-  test('older callers passing collected rows get no attribution', () => {
-    assert.equal(parseActiveList(INSTALLED, ATLAS, [row('same-id')]).waiting.size, 0)
-    assert.equal(parseActiveList(INSTALLED, ATLAS).waiting.size, 0)
-  })
-
-  test('single-profile gateway: unlabelled items are the owner\'s', () => {
-    const active = parseActiveList(INSTALLED, ATLAS, { singleProfile: true })
+  test('rows on another connection never share or receive the open gateway\'s items', () => {
+    const active = parse(INSTALLED, [row('same-id'), row('same-id', 'atlas', 'studio')])
     assert.equal(bucket(row('same-id'), active), 'needs-input')
-    assert.equal(bucket(row('same-id', 'atlas', 'studio'), active), 'unknown', 'another connection is never covered')
+    assert.equal(bucket(row('same-id', 'atlas', 'studio'), active), 'unknown')
   })
 
-  test('labelled items: own profile (and connection, when named) only', () => {
+  test('accepted residual (Mike, 2026-12-10): a copy beyond the loaded rows is not seen, matching core', () => {
+    // wren's copy of same-id is not among collected rows, so atlas's row takes the status.
+    assert.equal(bucket(row('same-id'), parse(INSTALLED, [row('same-id')])), 'needs-input')
+  })
+
+  test('an id no collected row holds is left out', () => {
+    const active = parse(INSTALLED, [row('other')])
+    assert.equal(Object.keys(active.byRuntime).length, 0)
+  })
+
+  test('labelled items go to the owner they name', () => {
     const item = INSTALLED.sessions[0]
-    const parse = extra => parseActiveList({ sessions: [{ ...item, ...extra }] }, ATLAS, { singleProfile: false })
-    assert.equal(parse({ profile: 'atlas' }).waiting.size, 1)
-    assert.equal(parse({ profile: 'atlas', connectionId: 'local' }).waiting.size, 1)
-    assert.equal(parse({ profile: 'atlas', connectionId: 'studio' }).waiting.size, 0)
-    assert.equal(parse({ profile: 'wren' }).waiting.size, 0)
-    assert.equal(parse({ connectionId: 'local' }).waiting.size, 0, 'a connection without a profile proves nothing')
+    const one = extra => parse({ sessions: [{ ...item, ...extra }] }, [row('same-id'), row('same-id', 'wren')])
+    assert.deepEqual([...one({ profile: 'atlas' }).waiting], [K('same-id')])
+    assert.deepEqual([...one({ profile: 'wren', connectionId: 'local' }).waiting], [K('same-id', 'wren')])
+    assert.equal(one({ profile: 'atlas', connectionId: 'studio' }).waiting.size, 0)
+    assert.equal(one({ profile: 'nobody' }).waiting.size, 0)
+    assert.equal(one({ connectionId: 'local' }).waiting.size, 0, 'a connection without a profile names nobody')
   })
 
-  test('ambiguity transition: a working chat that turns ambiguous is unknown, never Unread, and leaves no unseen mark (Evaluator R1 probe)', () => {
-    const before = parseActiveList({ sessions: [{ id: 'rt-a', session_key: 'chat', status: 'working' }] }, ATLAS, { singleProfile: true })
-    // The roster gains a second local agent: the same list is now ambiguous.
-    const after = parseActiveList({ sessions: [{ id: 'rt-a', session_key: 'chat', status: 'idle' }] }, ATLAS, { singleProfile: false })
+  test('ambiguity transition: a working chat that becomes shared is unknown, never Unread, and leaves no unseen mark (Evaluator R1 probe)', () => {
+    const before = parse({ sessions: [{ id: 'rt-a', session_key: 'chat', status: 'working' }] }, [row('chat')])
+    // Another owner's copy of the id is collected: the same live item is now ambiguous.
+    const after = parse({ sessions: [{ id: 'rt-a', session_key: 'chat', status: 'idle' }] }, [row('chat'), row('chat', 'wren')])
     const unseen = nextUnseen(new Set(), before, after, null)
     assert.equal(unseen.size, 0)
     assert.equal(statusBucket(row('chat'), buildLive(after, new Set(), {}, unseen)), 'unknown')
-    // An unseen mark from earlier is dropped and does not render as Unread.
     const kept = nextUnseen(new Set([K('chat')]), before, after, null)
     assert.equal(kept.has(K('chat')), false)
     assert.equal(statusBucket(row('chat'), buildLive(after, new Set(), {}, new Set([K('chat')]))), 'unknown')
-    // The row's own stored unread flag is still a stored fact.
     assert.equal(statusBucket(row('chat', 'atlas', 'local', { unread: true }), buildLive(after, new Set(), {})), 'unread')
+  })
+
+  test('a stale cached roster no longer changes attribution (Evaluator 2f7885c probe)', () => {
+    // Only "default" is on the roster, but wren's row is not collected: the item is left out, not given to default.
+    const DEFAULT = owner('local', 'default')
+    const active = parseActiveList(
+      { sessions: [{ id: 'rt-w', session_key: 'wren-chat', status: 'waiting' }] },
+      DEFAULT,
+      { owners: { [DEFAULT.key]: DEFAULT }, rows: [row('default-chat', 'default')] }
+    )
+    assert.equal(active.waiting.size, 0)
+    assert.equal(bucket(row('default-chat', 'default'), active), 'idle')
   })
 })
 
 describe('S-payload: a malformed success establishes nothing', () => {
   test('a response without a sessions array leaves the owner unknown (Evaluator probe)', async () => {
     for (const bad of [{}, { sessions: null }, null, 'x']) {
-      const active = await collectLive({ request: async () => bad }, ATLAS, [row('chat')])
+      const active = await collectLive({ request: async () => bad }, ATLAS, { rows: [row('chat')] })
       assert.equal(active.covered.size, 0)
       assert.equal(active.failed.has(ATLAS.key), true)
       assert.equal(bucket(row('chat'), active), 'unknown')
@@ -111,22 +119,22 @@ describe('S-payload: a malformed success establishes nothing', () => {
 })
 
 describe('R2: gateway event ownership', () => {
-  test('eventFromOwner: tags must name the owner; untagged only from a single-profile gateway', () => {
-    assert.equal(eventFromOwner({ type: 'error' }, ATLAS), false, 'untagged on a possibly shared gateway is unknown')
-    assert.equal(eventFromOwner({ type: 'error' }, ATLAS, true), true)
-    assert.equal(eventFromOwner({ type: 'error', connectionId: 'local', profile: 'atlas' }, ATLAS), true)
-    assert.equal(eventFromOwner({ type: 'error', connectionId: 'studio', profile: 'default' }, ATLAS), false)
-    assert.equal(eventFromOwner({ type: 'error', connectionId: 'local', profile: 'wren' }, ATLAS), false)
-    assert.equal(eventFromOwner({ type: 'error', profile: 'atlas' }, ATLAS), false, 'partly tagged')
-    assert.equal(eventFromOwner({ type: 'error', connectionId: 'studio', profile: 'default' }, STUDIO), true)
-    assert.equal(eventFromOwner({ type: 'error' }, null), false)
+  test('eventOwner: tagged events go to the owner they name; untagged are attributed later by id', () => {
+    const OWNERS = { [ATLAS.key]: ATLAS, 'agent:local:wren': owner('local', 'wren') }
+    assert.equal(eventOwner({ type: 'error' }, ATLAS, OWNERS), '')
+    assert.equal(eventOwner({ type: 'error', connectionId: 'local', profile: 'atlas' }, ATLAS, OWNERS), ATLAS.key)
+    assert.equal(eventOwner({ type: 'error', profile: 'wren' }, ATLAS, OWNERS), 'agent:local:wren')
+    assert.equal(eventOwner({ type: 'error', connectionId: 'studio', profile: 'default' }, ATLAS, OWNERS), null)
+    assert.equal(eventOwner({ type: 'error', profile: 'nobody' }, ATLAS, OWNERS), null)
+    assert.equal(eventOwner({ type: 'error', connectionId: 'local' }, ATLAS, OWNERS), null)
+    assert.equal(eventOwner({ type: 'error' }, null, OWNERS), null)
   })
 
   test('an owner-qualified error maps only through that owner\'s live list (owner swap / runtime id reuse)', () => {
     const errored = nextErrored(new Set(), { type: 'error', session_id: 'rt-shared' }, STUDIO.key)
     assert.deepEqual([...errored], ['agent:studio:atlas\nrt-shared'])
     // Later the open gateway is local atlas, which reuses runtime id rt-shared.
-    const localActive = parseActiveList({ sessions: [{ id: 'rt-shared', session_key: 'local-chat', status: 'idle' }] }, ATLAS, { singleProfile: true })
+    const localActive = parseActiveList({ sessions: [{ id: 'rt-shared', session_key: 'local-chat', status: 'idle' }] }, ATLAS, { rows: [row('local-chat')] })
     assert.equal(bucket(row('local-chat'), localActive, errored), 'idle')
     const own = nextErrored(new Set(), { type: 'error', session_id: 'rt-shared' }, ATLAS.key)
     assert.equal(bucket(row('local-chat'), localActive, own), 'errored')

@@ -13,7 +13,7 @@ Design rules that tests enforce:
 - Live status is read only from the gateway the window already has open (`host.request`). Never call `host.requestProfile` for status: it may start a stopped agent backend. Agents that are not read show "Status unavailable", never Idle.
 - Status identity is connection + profile + stored chat id (`rowKey`) for dedup, status sets, unseen storage and focus matching.
 - A successful list response that carries `errors` or `storage` problems is shown as degraded, never as an empty list.
-- Fail closed on ownership: a live item or event counts for an agent only when ownership is authoritative (it names that agent's profile and connection, or the open connection serves a single agent). Anything unproven or ambiguous renders "Status unavailable", never another agent's status, and never creates or keeps Unread.
+- Parity with core's Chats sidebar for live ownership: an unlabelled live item or event is credited by chat id to the one collected owner on the open connection that holds that id. When two or more collected owners share the id, those rows render "Status unavailable". Items and events that name a profile (and connection) go to that owner. Ambiguity never creates or keeps Unread.
 
 ## Read first
 

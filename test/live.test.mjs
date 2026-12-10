@@ -43,6 +43,14 @@ const row = (id, profile = 'atlas', connectionId = 'local', over = {}) => ({
 })
 const K = (id, profile = 'atlas', connectionId = 'local') => scopedKey(connectionId, profile, id)
 
+// A dedicated gateway: every listed stored id belongs to the owner's own
+// collected rows, and to no other profile.
+const ownRows = (result, owner_) =>
+  (Array.isArray(result?.sessions) ? result.sessions : [])
+    .filter(item => item && typeof item.id === 'string')
+    .map(item => ({ id: item.session_key || item.id, profile: owner_.profile, connection_id: owner_.connectionId }))
+const P = (result, owner_ = ATLAS) => parseActiveList(result, owner_, owner_ ? ownRows(result, owner_) : [])
+
 const ACTIVE = {
   sessions: [
     { id: 'rt-1', session_key: 'stored-1', status: 'waiting' },
@@ -55,7 +63,7 @@ const ACTIVE = {
 
 describe('parseActiveList', () => {
   test('maps runtime ids to owner-scoped keys and splits waiting from working', () => {
-    const active = parseActiveList(ACTIVE, ATLAS)
+    const active = P(ACTIVE, ATLAS)
     assert.deepEqual(active.byRuntime, {
       'rt-1': K('stored-1'),
       'rt-2': K('stored-2'),
@@ -70,7 +78,7 @@ describe('parseActiveList', () => {
 
   test('tolerates empty or malformed results; no owner means nothing is covered', () => {
     for (const bad of [undefined, null, {}, { sessions: null }, { sessions: [null, { status: 'working' }] }]) {
-      const active = parseActiveList(bad, ATLAS)
+      const active = P(bad, ATLAS)
       assert.equal(active.waiting.size + active.working.size, 0)
     }
 
@@ -79,7 +87,7 @@ describe('parseActiveList', () => {
   })
 
   test('a shared gateway item that names another profile is not attributed to this owner', () => {
-    const active = parseActiveList({ sessions: [{ id: 'rt-w', session_key: 'w', status: 'waiting', profile: 'wren' }] }, ATLAS)
+    const active = P({ sessions: [{ id: 'rt-w', session_key: 'w', status: 'waiting', profile: 'wren' }] }, ATLAS)
     assert.equal(active.waiting.size, 0)
     assert.equal(active.byRuntime['rt-w'], undefined)
   })
@@ -110,7 +118,7 @@ describe('collectLive (B1: never dials another backend)', () => {
 
   test('asks only the open gateway, through host.request', async () => {
     const fake = api(() => ACTIVE)
-    const live = await collectLive(fake, ATLAS)
+    const live = await collectLive(fake, ATLAS, ownRows(ACTIVE, ATLAS))
     assert.deepEqual(fake.calls, [['session.active_list', {}]])
     assert.deepEqual([...live.covered], ['agent:local:atlas'])
     assert.deepEqual([...live.waiting], [K('stored-1')])
@@ -146,7 +154,7 @@ describe('per-owner coverage (B2)', () => {
   })
 
   test('partial coverage: the read owner is idle, the unread owner is unknown', () => {
-    const live = buildLive(parseActiveList({ sessions: [] }, ATLAS), new Set(), {})
+    const live = buildLive(P({ sessions: [] }, ATLAS), new Set(), {})
     assert.equal(statusBucket(row('a', 'atlas'), live), 'idle')
     assert.equal(statusBucket(row('w', 'wren'), live), 'unknown')
     assert.equal(statusBucket(row('s', 'atlas', 'studio'), live), 'unknown')
@@ -159,17 +167,17 @@ describe('per-owner coverage (B2)', () => {
   })
 
   test('a waiting chat on another agent is unknown, not idle, however old its timestamp', () => {
-    const live = buildLive(parseActiveList({ sessions: [] }, ATLAS), new Set(), {})
+    const live = buildLive(P({ sessions: [] }, ATLAS), new Set(), {})
     assert.equal(statusBucket(row('old-wait', 'wren', 'local', { is_active: false, last_active: 1 }), live), 'unknown')
   })
 
   test('the stored is_active flag alone is never Working', () => {
-    const live = buildLive(parseActiveList({ sessions: [] }, ATLAS), new Set(), {})
+    const live = buildLive(P({ sessions: [] }, ATLAS), new Set(), {})
     assert.equal(statusBucket(row('recent', 'atlas', 'local', { is_active: true }), live), 'idle')
   })
 
   test('unknown ranks below Working and above Draft and Idle', () => {
-    const live = buildLive(parseActiveList({ sessions: [{ id: 'rt', session_key: 'busy', status: 'working' }] }, ATLAS), new Set(), {})
+    const live = buildLive(P({ sessions: [{ id: 'rt', session_key: 'busy', status: 'working' }] }, ATLAS), new Set(), {})
     const sorted = sortRows([row('idle-a'), row('w', 'wren'), row('busy'), row('draft', 'atlas', 'local', { message_count: 0 })], live)
     assert.deepEqual(sorted.map(entry => entry.bucket), ['working', 'unknown', 'draft', 'idle'])
   })
@@ -190,7 +198,7 @@ describe('nextUnseen (B2: only a read owner can finish a chat)', () => {
   })
 
   test('a failed poll never creates Unread (Evaluator B2 probe)', async () => {
-    const previous = parseActiveList({ sessions: [{ id: 'rt-wren', session_key: 'chat-wren', status: 'working' }] }, WREN)
+    const previous = P({ sessions: [{ id: 'rt-wren', session_key: 'chat-wren', status: 'working' }] }, WREN)
     const failed = await collectLive({ request: async () => Promise.reject(new Error('offline')) }, WREN)
     assert.equal(nextUnseen(new Set(), previous, failed, null).size, 0)
   })
@@ -231,14 +239,14 @@ describe('owner-scoped identity (B3)', () => {
   })
 
   test('working on one owner does not mark a same-id chat of another owner (Evaluator B3 probe)', () => {
-    const live = buildLive(parseActiveList({ sessions: [{ id: 'rt-a', session_key: 'same-id', status: 'working' }] }, ATLAS), new Set(), {})
+    const live = buildLive(P({ sessions: [{ id: 'rt-a', session_key: 'same-id', status: 'working' }] }, ATLAS), new Set(), {})
     assert.equal(statusBucket(row('same-id', 'atlas'), live), 'working')
     assert.equal(statusBucket(row('same-id', 'wren'), live), 'unknown')
     assert.equal(statusBucket(row('same-id', 'atlas', 'studio'), live), 'unknown')
   })
 
   test('needs input, errors and unseen stay with their owner', () => {
-    const active = parseActiveList({ sessions: [{ id: 'rt-w', session_key: 'same-id', status: 'waiting' }] }, ATLAS)
+    const active = P({ sessions: [{ id: 'rt-w', session_key: 'same-id', status: 'waiting' }] }, ATLAS)
     const live = buildLive(active, new Set(['rt-w']), {}, new Set([K('other', 'wren')]))
     assert.equal(statusBucket(row('same-id', 'atlas'), live), 'needs-input')
     assert.equal(statusBucket(row('same-id', 'wren'), live), 'unknown')
@@ -248,7 +256,7 @@ describe('owner-scoped identity (B3)', () => {
   })
 
   test('runtime ids the open gateway did not map are dropped, never guessed', () => {
-    const live = buildLive(parseActiveList(ACTIVE, ATLAS), new Set(['rt-4', 'unknown-rt']), { 'rt-4': true, 'other-rt': true })
+    const live = buildLive(P(ACTIVE, ATLAS), new Set(['rt-4', 'unknown-rt']), { 'rt-4': true, 'other-rt': true })
     assert.deepEqual([...live.errored], [K('stored-4')])
     assert.equal(live.busy.has(K('stored-4')), true)
     assert.equal([...live.busy].some(key => key.endsWith('other-rt')), false)
@@ -284,7 +292,7 @@ describe('nextErrored', () => {
 
 describe('unread versus busy', () => {
   test('plugin-tracked unseen shows Unread above Working only after busy clears', () => {
-    const active = parseActiveList({ sessions: [{ id: 'rt-x', session_key: 'x', status: 'idle' }] }, ATLAS)
+    const active = P({ sessions: [{ id: 'rt-x', session_key: 'x', status: 'idle' }] }, ATLAS)
     const busy = buildLive(active, new Set(), { 'rt-x': true }, new Set([K('x')]))
     assert.equal(statusBucket(row('x'), busy), 'working')
     const settled = buildLive(active, new Set(), { 'rt-x': false }, new Set([K('x')]))
@@ -298,8 +306,8 @@ describe('unread versus busy', () => {
 
 describe('pollInterval', () => {
   test('5 s while anything is working or waiting, else 15 s', () => {
-    assert.equal(pollInterval(parseActiveList(ACTIVE, ATLAS)), 5000)
-    assert.equal(pollInterval(parseActiveList({ sessions: [{ id: 'a', status: 'idle' }] }, ATLAS)), 15000)
+    assert.equal(pollInterval(P(ACTIVE, ATLAS)), 5000)
+    assert.equal(pollInterval(P({ sessions: [{ id: 'a', status: 'idle' }] }, ATLAS)), 15000)
     assert.equal(pollInterval(undefined), 15000)
   })
 })

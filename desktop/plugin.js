@@ -77,6 +77,12 @@ export function statusBucket(row, live) {
     return 'unread'
   }
 
+  // The open gateway listed a live chat with this id, but another profile
+  // holds the same id: whose it is cannot be told, so it is not shown as idle.
+  if (has(state.ambiguous, key)) {
+    return 'unknown'
+  }
+
   if (has(state.busy, key)) {
     return 'working'
   }
@@ -405,7 +411,7 @@ export async function collectSessions(api, now = Date.now() / 1000) {
     }
   }
 
-  for (const row of await collectMainChats(api, owners, rows, now)) {
+  for (const row of await collectMainChats(api, owners, rows, now, agents)) {
     rows.push(row)
   }
 
@@ -413,13 +419,34 @@ export async function collectSessions(api, now = Date.now() / 1000) {
 }
 
 /**
- * Agents' main chats. The stored-session list never returns hidden rows, so
- * read each local profile's `canonical_session` from the active gateway's
- * `profiles.list` (one call; it reads every profile's store without dialing
- * their backends; core's roster polls it too). Rows use the live tip id.
+ * The connection the active gateway belongs to: the SDK's `connectionId`, or
+ * 'local' when it is unset and every roster agent is local. null when it
+ * cannot be told (an unset id with remote agents in the roster).
  */
-async function collectMainChats(api, owners, rows, now) {
-  if (typeof api.request !== 'function') {
+export function activeConnection(api, agents) {
+  const value = api?.state?.connectionId?.get?.()
+
+  if (typeof value === 'string' && value) {
+    return value
+  }
+
+  return (agents || []).every(agent => (agent.connectionId || 'local') === 'local') ? 'local' : null
+}
+
+/**
+ * Agents' main chats. The stored-session list never returns hidden rows, so
+ * read each profile's `canonical_session` from the active gateway's
+ * `profiles.list` (one call; it reads every profile's store without dialing
+ * their backends; core's roster polls it too). `host.request` follows the
+ * active gateway, so rows are bound to that gateway's connection, and skipped
+ * when the connection cannot be told. Rows use the live tip id.
+ * `include_sessions` is a read; core may repair a recoverably archived main
+ * chat while answering it, which is core behavior, not a plugin write.
+ */
+async function collectMainChats(api, owners, rows, now, agents) {
+  const connectionId = activeConnection(api, agents)
+
+  if (typeof api.request !== 'function' || !connectionId) {
     return []
   }
 
@@ -436,10 +463,10 @@ async function collectMainChats(api, owners, rows, now) {
 
   for (const profile of Array.isArray(result?.profiles) ? result.profiles : []) {
     const main = profile?.canonical_session
-    const owner = Object.values(owners).find(item => item.connectionId === 'local' && item.backendProfile === profile?.name)
+    const owner = Object.values(owners).find(item => item.connectionId === connectionId && item.backendProfile === profile?.name)
     const id = main && (main.resolved_id || main.id)
 
-    if (!owner || !id || seen.has(scopedKey('local', owner.profile, id))) {
+    if (!owner || !id || seen.has(scopedKey(connectionId, owner.profile, id))) {
       continue
     }
 
@@ -456,7 +483,7 @@ async function collectMainChats(api, owners, rows, now) {
       last_active: lastActive,
       message_count: Number(main.message_count || 0),
       is_active: now - lastActive < 300,
-      connection_id: 'local',
+      connection_id: connectionId,
       profile: owner.profile,
       backend_profile: owner.backendProfile
     })
@@ -529,34 +556,81 @@ export function openGatewayOwner(owners, connectionId, profile) {
   return list.find(owner => owner.profile === name) ?? list.find(owner => owner.backendProfile === name) ?? null
 }
 
-const emptyLive = () => ({ byRuntime: {}, waiting: new Set(), working: new Set(), covered: new Set(), failed: new Map() })
+const emptyLive = () => ({
+  byRuntime: {},
+  waiting: new Set(),
+  working: new Set(),
+  covered: new Set(),
+  failed: new Map(),
+  ambiguous: new Set()
+})
 
 /**
- * Parse one gateway's `session.active_list` for `owner`: each live chat's
+ * Parse the open gateway's `session.active_list` for `owner`: each live chat's
  * runtime `id`, stored id (`session_key`) and `status` (waiting = an approval
- * or question is pending). An item that names another profile is skipped: a
- * shared gateway may list chats it cannot attribute to this owner.
+ * or question is pending).
+ *
+ * The list names no profile, and a launch gateway that multiplexes several
+ * profiles lists every live chat in its process. So an unlabelled item is
+ * attributed to `owner` only when its stored id belongs, among the collected
+ * `rows` on the owner's connection, to this owner and to no other profile.
+ * An id this owner shares with another profile (a copied or imported
+ * history) is ambiguous: that chat shows Status unavailable. Anything else is
+ * not this owner's and is left out. An item that names a profile is kept only
+ * when it names this owner. Absence from the list still means the owner's
+ * chats are not live, because every live chat of the open gateway's process
+ * is listed. A response without a `sessions` array establishes nothing.
  */
-export function parseActiveList(result, owner) {
+export function parseActiveList(result, owner, rows) {
   const live = emptyLive()
 
   if (!owner) {
     return live
   }
 
+  if (!Array.isArray(result?.sessions)) {
+    live.failed.set(owner.key, 'malformed session.active_list response')
+
+    return live
+  }
+
   live.covered.add(owner.key)
 
-  for (const item of Array.isArray(result?.sessions) ? result.sessions : []) {
-    if (!item || typeof item.id !== 'string') {
-      continue
-    }
+  const profilesById = new Map()
 
-    if (typeof item.profile === 'string' && item.profile && item.profile !== owner.profile && item.profile !== owner.backendProfile) {
+  for (const row of rows || []) {
+    if ((row.connection_id || 'local') === owner.connectionId) {
+      const profiles = profilesById.get(row.id) ?? new Set()
+      profiles.add(row.profile)
+      profilesById.set(row.id, profiles)
+    }
+  }
+
+  for (const item of result.sessions) {
+    if (!item || typeof item.id !== 'string') {
       continue
     }
 
     const stored = typeof item.session_key === 'string' && item.session_key ? item.session_key : item.id
     const key = scopedKey(owner.connectionId, owner.profile, stored)
+
+    if (typeof item.profile === 'string' && item.profile) {
+      if (item.profile !== owner.profile && item.profile !== owner.backendProfile) {
+        continue
+      }
+    } else {
+      const profiles = profilesById.get(stored)
+
+      if (!profiles?.has(owner.profile)) {
+        continue
+      }
+
+      if (profiles.size > 1) {
+        live.ambiguous.add(key)
+        continue
+      }
+    }
+
     live.byRuntime[item.id] = key
 
     if (item.status === 'waiting') {
@@ -575,13 +649,13 @@ export function parseActiveList(result, owner) {
  * failed read is recorded in `failed`, and no owner is then covered. With no
  * open owner nothing is covered and nothing is asked.
  */
-export async function collectLive(api, owner) {
+export async function collectLive(api, owner, rows) {
   if (!owner || typeof api.request !== 'function') {
     return emptyLive()
   }
 
   try {
-    return parseActiveList(await api.request('session.active_list', {}), owner)
+    return parseActiveList(await api.request('session.active_list', {}), owner, rows)
   } catch (error) {
     const live = emptyLive()
     live.failed.set(owner.key, errorText(error))
@@ -590,9 +664,35 @@ export async function collectLive(api, owner) {
   }
 }
 
-/** Errored runtime ids: an `error` event marks a session, its next `message.start` clears it. */
-export function nextErrored(errored, event) {
-  const sessionId = event && typeof event.session_id === 'string' ? event.session_id : null
+/**
+ * Whether a gateway event comes from `owner`'s gateway. Registry sockets tag
+ * their events with `connectionId` and `profile`; the primary socket's events
+ * are untagged. An untagged event is the open gateway's; a tagged event counts
+ * only when its tags name `owner`. A partly tagged or foreign event does not.
+ */
+export function eventFromOwner(event, owner) {
+  if (!owner || !event) {
+    return false
+  }
+
+  const connectionId = typeof event.connectionId === 'string' && event.connectionId ? event.connectionId : null
+  const profile = typeof event.profile === 'string' && event.profile ? event.profile : null
+
+  if (!connectionId && !profile) {
+    return true
+  }
+
+  return connectionId === owner.connectionId && (profile === owner.profile || profile === owner.backendProfile)
+}
+
+/**
+ * Errored runtime ids: an `error` event marks a session, its next
+ * `message.start` clears it. With `ownerKey`, the entry is stored as
+ * `<ownerKey>\n<runtime id>` so it can only ever map through that owner.
+ */
+export function nextErrored(errored, event, ownerKey) {
+  const runtimeId = event && typeof event.session_id === 'string' ? event.session_id : null
+  const sessionId = runtimeId && ownerKey ? `${ownerKey}\n${runtimeId}` : runtimeId
 
   if (!sessionId) {
     return errored
@@ -629,13 +729,19 @@ export function buildLive(active, erroredRuntime, busyBySession, unseen) {
     }
   }
 
-  for (const runtimeId of erroredRuntime || []) {
-    if (byRuntime[runtimeId]) {
-      errored.add(byRuntime[runtimeId])
+  const covered = new Set(active?.covered ?? [])
+
+  for (const entry of erroredRuntime || []) {
+    const split = String(entry).lastIndexOf('\n')
+    const ownerKey = split === -1 ? null : entry.slice(0, split)
+    const runtimeId = split === -1 ? entry : entry.slice(split + 1)
+    const key = byRuntime[runtimeId]
+
+    // An owner-qualified error maps only through that owner's own live list.
+    if (key && (!ownerKey || (covered.has(ownerKey) && ownerOfKey(key) === ownerKey))) {
+      errored.add(key)
     }
   }
-
-  const covered = new Set(active?.covered ?? [])
 
   return {
     known: covered.size > 0,
@@ -643,6 +749,7 @@ export function buildLive(active, erroredRuntime, busyBySession, unseen) {
     failed: new Map(active?.failed ?? []),
     unseen: new Set(unseen || []),
     needsInput: new Set(active?.waiting ?? []),
+    ambiguous: new Set(active?.ambiguous ?? []),
     errored,
     busy
   }
@@ -844,11 +951,11 @@ function createStore(ctx) {
       setUnseen(nextUnseen(unseen.get(), lastActive, active, focusedKey))
       lastActive = active
     },
-    /** A finished turn (message.complete) on the open gateway for a chat you are not in. */
-    markFinished(runtimeId, focusedKey) {
+    /** A finished turn (message.complete) from `ownerKey`'s gateway for a chat you are not in. */
+    markFinished(runtimeId, focusedKey, ownerKey) {
       const key = lastActive?.byRuntime?.[runtimeId]
 
-      if (key && key !== focusedKey && !unseen.get().has(key)) {
+      if (key && ownerKey && ownerOfKey(key) === ownerKey && key !== focusedKey && !unseen.get().has(key)) {
         setUnseen(new Set(unseen.get()).add(key))
       }
     },
@@ -1039,7 +1146,7 @@ const loadSessions = () => collectSessions(host)
 const atomValue = name => host.state[name]?.get?.() ?? null
 // Live status comes only from the gateway this window already has open (see openGatewayOwner).
 const openOwnerFor = data => openGatewayOwner(data?.agents ?? {}, atomValue('connectionId'), atomValue('profile'))
-const loadLiveFor = data => collectLive(host, openOwnerFor(data))
+const loadLiveFor = data => collectLive(host, openOwnerFor(data), data?.rows ?? [])
 const currentKeyFor = data => focusKey(data?.agents ?? {}, atomValue('focusedSessionOwner'), atomValue('focusedStoredSessionId'))
 
 function useSessions() {
@@ -1365,15 +1472,21 @@ export default {
     }
 
     ctx.onEvent('*', event => {
-      if (event?.type === 'message.complete' && typeof event.session_id === 'string') {
-        store.markFinished(event.session_id, currentKeyFor(queryClient.getQueryData(SESSIONS_KEY)))
-      }
+      const data = queryClient.getQueryData(SESSIONS_KEY)
+      const owner = openOwnerFor(data)
 
-      const previous = store.errored.get()
-      const next = nextErrored(previous, event)
+      // Errors and completions count only when the event provably comes from the open gateway.
+      if (eventFromOwner(event, owner)) {
+        if (event.type === 'message.complete' && typeof event.session_id === 'string') {
+          store.markFinished(event.session_id, currentKeyFor(data), owner.key)
+        }
 
-      if (next !== previous) {
-        store.errored.set(next)
+        const previous = store.errored.get()
+        const next = nextErrored(previous, event, owner.key)
+
+        if (next !== previous) {
+          store.errored.set(next)
+        }
       }
 
       const refresh = invalidationFor(event?.type)

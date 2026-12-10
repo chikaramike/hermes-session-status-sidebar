@@ -161,6 +161,7 @@ describe('agents main chats from profiles.list', () => {
 
   test('adds one hidden Bot Chat row per local agent, keyed by the live tip id', async () => {
     const api = fakeApi({ agents: [LOCAL, LOCAL_2, REMOTE], pages: { 'local:atlas': [{ id: 'a1' }] } })
+    api.state = { connectionId: { get: () => 'local' } }
     const asked = []
     api.request = async (method, params) => (asked.push([method, params]), method === 'profiles.list' ? profilesList : {})
     const { rows } = await collectSessions(api, NOW)

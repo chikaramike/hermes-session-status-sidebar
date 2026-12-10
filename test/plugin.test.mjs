@@ -63,16 +63,49 @@ test('register adds one right-sidebar pane, one event listener and English strin
   for (const dispose of calls.dispose) dispose()
 })
 
-test('an error event marks the session as errored in plugin state', () => {
+const SESSIONS_KEY = ['session-status-sidebar', 'sessions']
+const OPEN_ATLAS = { agents: { 'agent:local:atlas': { key: 'agent:local:atlas', connectionId: 'local', profile: 'atlas', backendProfile: 'atlas', route: null } }, rows: [] }
+
+async function withOpenAtlas(fn) {
+  const { host, queryClient } = await import('@hermes/plugin-sdk')
+  const savedState = host.state
+  const savedData = queryClient.getQueryData(SESSIONS_KEY)
+  host.state = { ...host.state, profile: { get: () => 'atlas' }, connectionId: { get: () => 'local' } }
+  queryClient.setQueryData(SESSIONS_KEY, OPEN_ATLAS)
+
+  try {
+    return await fn()
+  } finally {
+    host.state = savedState
+    queryClient.setQueryData(SESSIONS_KEY, savedData)
+  }
+}
+
+test('an error event from the open gateway marks the session errored, scoped to its owner', () =>
+  withOpenAtlas(() => {
+    const { ctx, calls } = fakeCtx()
+    const store = plugin.register(ctx)
+    const listener = calls.onEvent[0].listener
+
+    listener({ type: 'error', session_id: 'rt-1' })
+    assert.deepEqual([...store.errored.get()], ['agent:local:atlas\nrt-1'])
+    listener({ type: 'message.start', session_id: 'rt-1' })
+    assert.deepEqual([...store.errored.get()], [])
+
+    // Tagged for the open owner: accepted. Tagged for another source, or partly tagged: ignored.
+    listener({ type: 'error', session_id: 'rt-2', connectionId: 'local', profile: 'atlas' })
+    listener({ type: 'error', session_id: 'rt-3', connectionId: 'studio', profile: 'default' })
+    listener({ type: 'error', session_id: 'rt-4', profile: 'atlas' })
+    assert.deepEqual([...store.errored.get()], ['agent:local:atlas\nrt-2'])
+
+    for (const dispose of calls.dispose) dispose()
+  }))
+
+test('with no open owner, events change nothing', () => {
   const { ctx, calls } = fakeCtx()
   const store = plugin.register(ctx)
-  const listener = calls.onEvent[0].listener
-
-  listener({ type: 'error', session_id: 'rt-1' })
-  assert.deepEqual([...store.errored.get()], ['rt-1'])
-  listener({ type: 'message.start', session_id: 'rt-1' })
-  assert.deepEqual([...store.errored.get()], [])
-
+  calls.onEvent[0].listener({ type: 'error', session_id: 'rt-1' })
+  assert.equal(store.errored.get().size, 0)
   for (const dispose of calls.dispose) dispose()
 })
 
@@ -156,7 +189,7 @@ test('the next-chat command opens the most urgent chat, or says nothing needs yo
   }
 })
 
-test('unseen chats persist, come from live edges and finished turns, and clear on focus', async () => {
+test('unseen chats persist, come from live edges and finished turns, and clear on focus', () => withOpenAtlas(async () => {
   const { host } = await import('@hermes/plugin-sdk')
   const { ctx, calls, storage } = fakeCtx()
   const k = (id, profile = 'atlas') => `local\n${profile}\n${id}`
@@ -198,8 +231,13 @@ test('unseen chats persist, come from live edges and finished turns, and clear o
   assert.equal(store.unseen.get().has(k('b', 'wren')), false)
   assert.equal(store.unseen.get().has(k('b')), true)
 
+  // A completion tagged for another source never marks the open owner's chat (Evaluator R2).
+  store.observeLive(live([k('c')], { 'rt-c': k('c') }), 'other')
+  calls.onEvent[0].listener({ type: 'message.complete', session_id: 'rt-c', connectionId: 'studio', profile: 'default' })
+  assert.equal(store.unseen.get().has(k('c')), false)
+
   for (const dispose of calls.dispose) dispose()
-})
+}))
 
 test('the pane tab shows an inbox icon like core tabs', async () => {
   const { Codicon } = await import('@hermes/plugin-sdk')

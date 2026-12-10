@@ -1,0 +1,180 @@
+import assert from 'node:assert/strict'
+import { describe, test } from 'node:test'
+
+import { buildLive, collectAllLive, collectSessions, nextUnseen, remoteLiveOwners, scopedKey, statusBucket } from '../desktop/plugin.js'
+
+// Made-up setup: the window is on "harbor" (a remote URL host) as agent "atlas".
+// "wren" and "lark" are other agents on the same host; "fern" is on this
+// device, "moss" on an SSH host and "kelp" on a cloud machine.
+const owner = (connectionId, profile, kind, extra = {}) => ({
+  key: `agent:${connectionId}:${profile}`,
+  connectionId,
+  profile,
+  backendProfile: profile,
+  kind,
+  listed: true,
+  liveRoute: { connectionId, mode: kind === 'local' ? 'local' : 'remote', profile, targetProfile: profile },
+  ...extra
+})
+const ATLAS = owner('harbor', 'atlas', 'remote')
+const WREN = owner('harbor', 'wren', 'remote')
+const LARK = owner('harbor', 'lark', 'remote')
+const FERN = owner('local', 'fern', 'local')
+const MOSS = owner('tunnel', 'moss', 'ssh')
+const KELP = owner('cloudbox', 'kelp', 'cloud')
+const GONE = owner('harbor', 'gone', 'remote', { listed: false })
+const OWNERS = Object.fromEntries([ATLAS, WREN, LARK, FERN, MOSS, KELP, GONE].map(item => [item.key, item]))
+
+const row = (id, o, over = {}) => ({ id, profile: o.profile, connection_id: o.connectionId, message_count: 4, ...over })
+const ROWS = [row('a1', ATLAS), row('w1', WREN), row('w2', WREN), row('l1', LARK), row('f1', FERN), row('m1', MOSS), row('k1', KELP)]
+const K = (id, o) => scopedKey(o.connectionId, o.profile, id)
+
+/** A fake SDK: host.request answers for the open agent; requestProfile throws for any non-remote route. */
+function fakeApi(answers, { failing = [] } = {}) {
+  const asked = []
+
+  return {
+    asked,
+    request: async method => (method === 'session.active_list' ? answers.atlas ?? { sessions: [] } : {}),
+    requestProfile: async (route, method, params, timeoutMs) => {
+      const target = Object.values(OWNERS).find(item => item.connectionId === route.connectionId && item.profile === route.profile)
+      asked.push(route.profile)
+      assert.equal(typeof route, 'object', 'a route descriptor, never a bare profile')
+      assert.equal(method, 'session.active_list')
+      assert.ok(timeoutMs > 0, 'bounded timeout')
+
+      if (!target || target.kind !== 'remote') {
+        throw new Error(`requestProfile may start or wake ${route.profile}`)
+      }
+
+      if (failing.includes(route.profile)) {
+        throw new Error('profile_mismatch')
+      }
+
+      return answers[route.profile] ?? { sessions: [] }
+    }
+  }
+}
+
+describe('remoteLiveOwners: who may be asked directly', () => {
+  test('only listed agents on remote URL connections, never the open agent', () => {
+    assert.deepEqual(remoteLiveOwners(OWNERS, ATLAS).map(item => item.profile).sort(), ['lark', 'wren'])
+  })
+
+  test('no open agent: every listed remote agent', () => {
+    assert.deepEqual(remoteLiveOwners(OWNERS, null).map(item => item.profile).sort(), ['atlas', 'lark', 'wren'])
+  })
+})
+
+describe('collectAllLive', () => {
+  test('a working chat of another agent on the same host shows Working; its quiet chat is Idle', async () => {
+    const api = fakeApi({ wren: { sessions: [{ id: 'w1', session_key: 'w1', status: 'working' }] } })
+    const live = buildLive(await collectAllLive(api, ATLAS, { owners: OWNERS, rows: ROWS }), new Set(), {})
+    assert.equal(statusBucket(row('w1', WREN), live), 'working')
+    assert.equal(statusBucket(row('w2', WREN), live), 'idle')
+    assert.equal(statusBucket(row('l1', LARK), live), 'idle')
+    assert.equal(statusBucket(row('a1', ATLAS), live), 'idle')
+    assert.deepEqual(api.asked.sort(), ['lark', 'wren'])
+  })
+
+  test('needs input on another agent shows Needs input', async () => {
+    const api = fakeApi({ lark: { sessions: [{ id: 'l1', session_key: 'l1', status: 'waiting' }] } })
+    const live = buildLive(await collectAllLive(api, ATLAS, { owners: OWNERS, rows: ROWS }), new Set(), {})
+    assert.equal(statusBucket(row('l1', LARK), live), 'needs-input')
+  })
+
+  test('local, ssh and cloud agents are never asked and show Status unavailable', async () => {
+    const api = fakeApi({})
+    const live = buildLive(await collectAllLive(api, ATLAS, { owners: OWNERS, rows: ROWS }), new Set(), {})
+    assert.ok(!api.asked.some(name => ['fern', 'moss', 'kelp', 'gone'].includes(name)))
+    for (const [id, o] of [['f1', FERN], ['m1', MOSS], ['k1', KELP]]) {
+      assert.equal(statusBucket(row(id, o), live), 'unknown', o.profile)
+    }
+  })
+
+  test('one agent failing leaves only that agent unavailable and is recorded', async () => {
+    const api = fakeApi({ wren: { sessions: [{ id: 'w1', session_key: 'w1', status: 'working' }] } }, { failing: ['lark'] })
+    const active = await collectAllLive(api, ATLAS, { owners: OWNERS, rows: ROWS })
+    const live = buildLive(active, new Set(), {})
+    assert.equal(statusBucket(row('l1', LARK), live), 'unknown')
+    assert.equal(statusBucket(row('w1', WREN), live), 'working')
+    assert.equal(active.failed.get(LARK.key), 'profile_mismatch')
+    assert.equal(active.failed.has(ATLAS.key), false)
+  })
+
+  test('a chat on another agent that stops working while you are elsewhere becomes Unread', async () => {
+    const before = await collectAllLive(fakeApi({ wren: { sessions: [{ id: 'w1', session_key: 'w1', status: 'working' }] } }), ATLAS, { owners: OWNERS, rows: ROWS })
+    const after = await collectAllLive(fakeApi({}), ATLAS, { owners: OWNERS, rows: ROWS })
+    assert.deepEqual([...nextUnseen(new Set(), before, after, K('a1', ATLAS))], [K('w1', WREN)])
+  })
+
+  test('a failed poll of that agent never creates Unread', async () => {
+    const before = await collectAllLive(fakeApi({ wren: { sessions: [{ id: 'w1', session_key: 'w1', status: 'working' }] } }), ATLAS, { owners: OWNERS, rows: ROWS })
+    const after = await collectAllLive(fakeApi({}, { failing: ['wren'] }), ATLAS, { owners: OWNERS, rows: ROWS })
+    assert.equal(nextUnseen(new Set(), before, after, null).size, 0)
+  })
+
+  test('an item in one agent answer is that agent alone, even if another agent holds the same id', async () => {
+    const rows = [...ROWS, row('copy', WREN), row('copy', LARK)]
+    const api = fakeApi({ wren: { sessions: [{ id: 'copy', session_key: 'copy', status: 'working' }] } })
+    const live = buildLive(await collectAllLive(api, ATLAS, { owners: OWNERS, rows }), new Set(), {})
+    assert.equal(statusBucket(row('copy', WREN), live), 'working')
+    assert.equal(statusBucket(row('copy', LARK), live), 'idle')
+  })
+
+  test('without requestProfile only the open agent is read', async () => {
+    const api = fakeApi({})
+    delete api.requestProfile
+    const live = buildLive(await collectAllLive(api, ATLAS, { owners: OWNERS, rows: ROWS }), new Set(), {})
+    assert.equal(statusBucket(row('w1', WREN), live), 'unknown')
+    assert.equal(statusBucket(row('a1', ATLAS), live), 'idle')
+  })
+})
+
+describe('collectSessions marks kind and whether the list loaded', () => {
+  test('kind from the roster; a failed list is not listed', async () => {
+    const agents = [
+      { connectionId: 'harbor', connectionKind: 'remote', connectionLabel: 'Harbor', profile: 'atlas' },
+      { connectionId: 'harbor', connectionKind: 'remote', connectionLabel: 'Harbor', profile: 'gone' },
+      { connectionId: 'local', connectionKind: 'local', connectionLabel: 'This device', profile: 'fern' }
+    ]
+    const api = {
+      agents: async () => ({ agents }),
+      profileRoutes: async () => [],
+      listPersistedSessions: async (route, options) => {
+        if (options.profile === 'gone') throw new Error('unreachable')
+        return { sessions: [] }
+      }
+    }
+    const { agents: owners } = await collectSessions(api)
+    assert.equal(owners['agent:harbor:atlas'].kind, 'remote')
+    assert.equal(owners['agent:harbor:atlas'].listed, true)
+    assert.equal(owners['agent:harbor:gone'].listed, false)
+    assert.equal(owners['agent:local:fern'].kind, 'local')
+  })
+})
+
+describe('socket holds for polled remote agents', () => {
+  test('held once per polled agent, released when no longer polled or on dispose', async () => {
+    const { releaseRemoteSockets } = await import('../desktop/plugin.js')
+    const held = new Map()
+    const api = fakeApi({})
+    api.retainProfileSocket = route => {
+      held.set(route.profile, (held.get(route.profile) ?? 0) + 1)
+      return () => held.set(route.profile, held.get(route.profile) - 1)
+    }
+    // Window on the same host: requests ride its socket, so nothing is held.
+    await collectAllLive(api, ATLAS, { owners: OWNERS, rows: ROWS, activeConnectionId: 'harbor' })
+    assert.deepEqual(Object.fromEntries(held), {})
+    // Window on this device: each polled remote agent is held once, across polls.
+    await collectAllLive(api, FERN, { owners: OWNERS, rows: ROWS, activeConnectionId: 'local' })
+    await collectAllLive(api, FERN, { owners: OWNERS, rows: ROWS, activeConnectionId: 'local' })
+    assert.deepEqual(Object.fromEntries(held), { atlas: 1, wren: 1, lark: 1 })
+    // Back on the host: holds are released.
+    await collectAllLive(api, ATLAS, { owners: OWNERS, rows: ROWS, activeConnectionId: 'harbor' })
+    assert.deepEqual(Object.fromEntries(held), { atlas: 0, wren: 0, lark: 0 })
+    await collectAllLive(api, FERN, { owners: OWNERS, rows: ROWS, activeConnectionId: 'local' })
+    releaseRemoteSockets()
+    assert.deepEqual(Object.fromEntries(held), { atlas: 0, wren: 0, lark: 0 })
+  })
+})

@@ -396,7 +396,10 @@ export async function collectSessions(api, now = Date.now() / 1000) {
       profile: agent.profile,
       backendProfile,
       route,
-      liveRoute: liveRouteFor(agent, routes)
+      liveRoute: liveRouteFor(agent, routes),
+      kind: agent.connectionKind || (connectionId === 'local' ? 'local' : 'remote'),
+      // Its chat list loaded this cycle (a passive read): the source answered.
+      listed: !reason || reason === 'degraded'
     }
 
     if (reason) {
@@ -730,6 +733,110 @@ export async function collectLive(api, owner, options) {
 
     return live
   }
+}
+
+/**
+ * Agents whose live status may be asked of their own session handler with
+ * `host.requestProfile`: on a remote (URL) connection whose chat list loaded
+ * this cycle, other than the open agent. For such a source the Desktop
+ * sends the request over the connection it already holds (or opens a socket
+ * to the URL); it starts no process, and the server routes it only to an
+ * agent it already serves, refusing others (core `gateway/session_controls.py`
+ * `_sibling_for`). Local, ssh and cloud sources can start or wake a backend,
+ * so they are never asked and show Status unavailable.
+ */
+export function remoteLiveOwners(owners, openOwner) {
+  return Object.values(owners || {}).filter(
+    owner => owner.kind === 'remote' && owner.listed === true && owner.liveRoute && owner.key !== openOwner?.key
+  )
+}
+
+const LIVE_REMOTE_TIMEOUT_MS = 8000
+
+// Sockets held open for polled remote agents (owner key -> release). Without
+// a hold, a route that does not ride the window's own connection would open
+// and close a socket on every poll (core #93594). Local routes are exempt in
+// core, and only remote agents are polled here.
+const retained = new Map()
+
+/**
+ * Hold sockets for exactly `owners` that are on another connection than the
+ * window's; release any no longer held. Agents on the window's own
+ * connection ride its existing socket, and a held secondary there would be a
+ * second socket to the same backend (core `ridesPrimaryBackend` notes).
+ */
+export function retainRemoteSockets(api, owners, activeConnectionId = null) {
+  const held = owners.filter(owner => !activeConnectionId || owner.connectionId !== activeConnectionId)
+  const keep = new Set(held.map(owner => owner.key))
+
+  for (const [key, release] of retained) {
+    if (!keep.has(key)) {
+      retained.delete(key)
+      release()
+    }
+  }
+
+  if (typeof api.retainProfileSocket !== 'function') {
+    return
+  }
+
+  for (const owner of held) {
+    if (!retained.has(owner.key)) {
+      retained.set(owner.key, api.retainProfileSocket(owner.liveRoute))
+    }
+  }
+}
+
+/** Release every held socket (plugin disposed). */
+export function releaseRemoteSockets() {
+  retainRemoteSockets({}, [])
+}
+
+/**
+ * Live status for every agent the plugin may ask: the open agent through
+ * the window's own gateway (`host.request`), and each `remoteLiveOwners`
+ * agent through `host.requestProfile`. A per-agent answer comes from that
+ * agent's own handler, so its items are that agent's. One agent failing
+ * leaves only that agent uncovered.
+ */
+export async function collectAllLive(api, openOwner, options) {
+  const owners = options?.owners ?? {}
+  const rows = Array.isArray(options?.rows) ? options.rows : []
+  const remotes = typeof api.requestProfile === 'function' ? remoteLiveOwners(owners, openOwner) : []
+  retainRemoteSockets(api, remotes, options?.activeConnectionId ?? openOwner?.connectionId ?? null)
+  const parts = await Promise.all([
+    collectLive(api, openOwner, options),
+    ...remotes.map(async owner => {
+      const own = { owners: { [owner.key]: owner }, rows: rows.filter(row => agentKey(row.connection_id || 'local', row.profile) === owner.key) }
+
+      try {
+        return parseActiveList(await api.requestProfile(owner.liveRoute, 'session.active_list', {}, LIVE_REMOTE_TIMEOUT_MS), owner, own)
+      } catch (error) {
+        const live = emptyLive()
+        live.failed.set(owner.key, errorText(error))
+
+        return live
+      }
+    })
+  ])
+
+  const merged = emptyLive()
+
+  for (const part of parts) {
+    Object.assign(merged.byRuntime, part.byRuntime)
+
+    for (const name of ['waiting', 'working', 'covered', 'ambiguous']) {
+      for (const value of part[name]) {
+        merged[name].add(value)
+      }
+    }
+
+    for (const [key, value] of part.failed) {
+      merged.failed.set(key, value)
+    }
+  }
+
+  return merged
 }
 
 /**
@@ -1127,7 +1234,7 @@ const EN = {
     degraded: label => `${label}: some chats could not be read, so this list may be incomplete.`
   },
   liveUnavailable: 'Live status could not be read. Showing stored status only.',
-  liveOthers: 'Live status is read only from the agent open in this window. Other agents show Status unavailable.',
+  liveOthers: 'Live status is read from the agent open in this window and from agents on remote connections. Agents on this device, SSH or cloud connections show Status unavailable.',
   openFailed: 'Could not open that chat.',
   next: {
     command: 'Next chat that needs me',
@@ -1175,7 +1282,7 @@ const JA = {
     degraded: label => `${label}: 一部のチャットを読み込めなかったため、一覧が不完全な可能性があります。`
   },
   liveUnavailable: 'ライブの状態を取得できません。保存済みの状態のみ表示しています。',
-  liveOthers: 'ライブの状態は、このウィンドウで開いているエージェントからのみ取得します。他のエージェントは状態不明と表示されます。',
+  liveOthers: 'ライブの状態は、このウィンドウで開いているエージェントとリモート接続のエージェントから取得します。このデバイス、SSH、クラウド接続のエージェントは状態不明と表示されます。',
   openFailed: 'チャットを開けませんでした。',
   next: {
     command: '次の要対応チャット',
@@ -1233,7 +1340,8 @@ const loadSessions = () => collectSessions(host)
 const atomValue = name => host.state[name]?.get?.() ?? null
 // Live status comes only from the gateway this window already has open (see openGatewayOwner).
 const openOwnerFor = data => openGatewayOwner(data?.agents ?? {}, atomValue('connectionId'), atomValue('profile'))
-const loadLiveFor = data => collectLive(host, openOwnerFor(data), { owners: data?.agents ?? {}, rows: data?.rows ?? [] })
+const loadLiveFor = data =>
+  collectAllLive(host, openOwnerFor(data), { owners: data?.agents ?? {}, rows: data?.rows ?? [], activeConnectionId: atomValue('connectionId') })
 const currentKeyFor = data => focusKey(data?.agents ?? {}, atomValue('focusedSessionOwner'), atomValue('focusedStoredSessionId'))
 
 function useSessions() {
@@ -1501,7 +1609,8 @@ function Panel({ store }) {
 
   const notes = [
     ...(sessions.data?.unavailable ?? []).map(item => t(`unavailable.${item.reason}`, item.label)),
-    ...(live.isError || (live.data?.failed?.size ?? 0) > 0 ? [t('liveUnavailable')] : []),
+    // Only the open agent's failed read warns; a remote agent that did not answer just shows Status unavailable.
+    ...(live.isError || live.data?.failed?.has(openOwnerFor(sessions.data)?.key) ? [t('liveUnavailable')] : []),
     ...(view.sorted.some(entry => entry.bucket === 'unknown') ? [t('liveOthers')] : [])
   ]
 
@@ -1623,6 +1732,7 @@ export default {
     ctx.onDispose(() => {
       cancelLive?.()
       cancelList?.()
+      releaseRemoteSockets()
     })
 
     ctx.register({

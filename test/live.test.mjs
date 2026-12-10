@@ -313,8 +313,9 @@ describe('pollInterval', () => {
 })
 
 describe('invalidationFor', () => {
-  test('turn and prompt events refresh live status; finished turns also refresh the list', () => {
-    assert.deepEqual(invalidationFor('message.start'), { live: true, sessions: false })
+  test('turn and prompt events refresh live status; new, started and finished turns also refresh the list', () => {
+    assert.deepEqual(invalidationFor('message.start'), { live: true, sessions: true })
+    assert.deepEqual(invalidationFor('session.info'), { live: true, sessions: true })
     assert.deepEqual(invalidationFor('clarify.request'), { live: true, sessions: false })
     assert.deepEqual(invalidationFor('approval.settled'), { live: true, sessions: false })
     assert.deepEqual(invalidationFor('connection.request'), { live: true, sessions: false })
@@ -323,7 +324,7 @@ describe('invalidationFor', () => {
     assert.deepEqual(invalidationFor('sessions.changed'), { live: false, sessions: true })
     assert.deepEqual(invalidationFor('message.delta'), { live: false, sessions: false })
     assert.deepEqual(invalidationFor(undefined), { live: false, sessions: false })
-    for (const type of ['tool.start', 'tool.complete', 'request.cancel', 'session.info']) {
+    for (const type of ['tool.start', 'tool.complete', 'request.cancel']) {
       assert.deepEqual(invalidationFor(type), { live: true, sessions: false }, type)
     }
   })

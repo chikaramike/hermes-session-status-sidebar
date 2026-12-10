@@ -1064,11 +1064,141 @@ const LIVE_EVENTS = new Set([
   'tool.complete',
   'tool.start'
 ])
-const LIST_EVENTS = new Set(['error', 'message.complete', 'sessions.changed'])
+// message.start and session.info come first for a new chat, so its row appears as soon as core's does.
+const LIST_EVENTS = new Set(['error', 'message.complete', 'message.start', 'session.info', 'sessions.changed'])
 
 /** Which queries a gateway event should refresh. */
 export function invalidationFor(type) {
   return { live: LIVE_EVENTS.has(type), sessions: LIST_EVENTS.has(type) }
+}
+
+/** Debounce for event-driven list refreshes, the same scale as the live refresh. */
+export const LIST_REFRESH_MS = 250
+
+/**
+ * The roster owner whose chat list an event concerns: the profile (and
+ * connection, when present) it is tagged with, else the open agent for an
+ * untagged event (the window's own socket). null when it cannot be told.
+ */
+export function listOwnerFor(event, owners, openOwner) {
+  const profile = typeof event?.profile === 'string' && event.profile ? event.profile : null
+  const connectionId = typeof event?.connectionId === 'string' && event.connectionId ? event.connectionId : null
+
+  if (!profile && !connectionId) {
+    return openOwner ?? null
+  }
+
+  if (!profile) {
+    return null
+  }
+
+  const connection = connectionId ?? openOwner?.connectionId ?? null
+
+  return (
+    Object.values(owners || {}).find(
+      owner => owner.connectionId === connection && (owner.profile === profile || owner.backendProfile === profile)
+    ) ?? null
+  )
+}
+
+/**
+ * Whether one agent's chat list may be re-read on its own. Only agents the
+ * last full sweep listed, on the same route and with the same request the
+ * sweep uses (nothing new is asked): the open agent; agents on remote (URL)
+ * connections; agents on this device only when readLocal is on. ssh, cloud
+ * and unknown-kind agents wait for the regular sweep.
+ */
+export function mayRefreshOwnerList(owner, openOwner, readLocal = false) {
+  if (!owner || owner.listed !== true || !owner.route) {
+    return false
+  }
+
+  if (openOwner && owner.key === openOwner.key) {
+    return true
+  }
+
+  return owner.kind === 'remote' || (owner.kind === 'local' && readLocal === true)
+}
+
+/**
+ * Replace one owner's listed rows with a fresh page, keeping every other
+ * owner's rows and this owner's main chat (main chats come from
+ * profiles.list, not from the listing).
+ */
+export function patchOwnerRows(data, owner, sessions) {
+  const mine = row => agentKey(row.connection_id || 'local', row.profile) === owner.key
+  const fresh = sessions.map(row => ({ ...row, connection_id: owner.connectionId, profile: owner.profile, backend_profile: owner.backendProfile }))
+  const ids = new Set(fresh.map(row => row.id))
+  const mains = (data.rows ?? []).filter(row => mine(row) && row.hidden === true && !ids.has(row.id))
+
+  return { ...data, rows: [...(data.rows ?? []).filter(row => !mine(row)), ...fresh, ...mains] }
+}
+
+/**
+ * Coalesce per-key refresh requests: while a refresh for a key is waiting or
+ * running, more requests for it do not start another; one that arrives while
+ * it runs schedules a single follow-up. `schedule(fn, ms)` returns a cancel.
+ * A request with a shorter delay pulls a waiting refresh forward.
+ */
+export function createListRefresher(run, schedule, delay = LIST_REFRESH_MS) {
+  const entries = new Map()
+
+  const fire = async key => {
+    const entry = entries.get(key)
+
+    if (!entry) {
+      return
+    }
+
+    entry.cancel = null
+    entry.running = true
+
+    try {
+      await run(key)
+    } catch {
+      // A failed refresh leaves the cached list as it was.
+    } finally {
+      entry.running = false
+
+      if (entry.again) {
+        entry.again = false
+        entry.ms = delay
+        entry.cancel = schedule(() => void fire(key), delay)
+      } else {
+        entries.delete(key)
+      }
+    }
+  }
+
+  return {
+    request(key, ms = delay) {
+      const entry = entries.get(key)
+
+      if (entry) {
+        if (entry.running) {
+          entry.again = true
+        } else if (entry.cancel && ms < entry.ms) {
+          entry.cancel()
+          entry.ms = ms
+          entry.cancel = schedule(() => void fire(key), ms)
+        }
+
+        return
+      }
+
+      const created = { running: false, again: false, ms, cancel: null }
+      entries.set(key, created)
+      created.cancel = schedule(() => void fire(key), ms)
+    },
+    pending: () => entries.size,
+    cancelAll() {
+      for (const entry of entries.values()) {
+        entry.cancel?.()
+      }
+
+      entries.clear()
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1437,6 +1567,48 @@ const loadLiveFor = (data, prefs = DEFAULT_PREFS, retain = true) =>
     retain
   })
 const currentKeyFor = data => focusKey(data?.agents ?? {}, atomValue('focusedSessionOwner'), atomValue('focusedStoredSessionId'))
+
+/**
+ * Re-read one owner's chat list (the same route and request as the full
+ * sweep) and patch it into the cached list. Any failure, a degraded page, or
+ * a cache without that owner leaves the cache untouched. Returns whether it
+ * patched.
+ */
+export async function refreshOwnerList(api, client, ownerKey) {
+  const owner = client.getQueryData(SESSIONS_KEY)?.agents?.[ownerKey]
+
+  if (!owner || typeof api.listPersistedSessions !== 'function') {
+    return false
+  }
+
+  let page
+
+  try {
+    page = await api.listPersistedSessions(owner.route, { profile: owner.backendProfile, limit: SESSION_LIMIT })
+  } catch {
+    return false
+  }
+
+  if (!Array.isArray(page?.sessions) || pageProblems(page)) {
+    return false
+  }
+
+  const latest = client.getQueryData(SESSIONS_KEY)
+  const current = latest?.agents?.[ownerKey]
+
+  if (!current) {
+    return false
+  }
+
+  client.setQueryData(SESSIONS_KEY, patchOwnerRows(latest, current, page.sessions))
+
+  return true
+}
+
+/** Whether the cached list holds a stored id (its own id or a lineage alias). */
+export function listHolds(data, storedId) {
+  return (data?.rows ?? []).some(row => rowAliases(row).has(storedId))
+}
 
 function useSessions() {
   return useQuery({ queryKey: SESSIONS_KEY, queryFn: loadSessions, staleTime: 10000, refetchInterval: 30000 })
@@ -1867,11 +2039,44 @@ export default {
       return ctx.setTimeout(() => void queryClient.invalidateQueries({ queryKey }), ms)
     }
 
-    // Opening a chat marks it seen.
+    // Event-driven list refreshes re-read only the agent concerned; the full sweep stays on its 30 s poll.
+    const lists = createListRefresher(
+      key => refreshOwnerList(host, queryClient, key),
+      (fn, ms) => ctx.setTimeout(fn, ms)
+    )
+    ctx.onDispose(() => lists.cancelAll())
+    const refreshListFor = (owner, ms) => {
+      const data = queryClient.getQueryData(SESSIONS_KEY)
+
+      if (!data) {
+        return
+      }
+
+      if (owner && mayRefreshOwnerList(owner, openOwnerFor(data), store.prefs.get().readLocal)) {
+        lists.request(owner.key, ms)
+      } else if (!owner) {
+        // Whose list changed cannot be told: one debounced full sweep.
+        cancelList = later(cancelList, SESSIONS_KEY, LIST_REFRESH_MS)
+      }
+      // A known agent that may not be re-read on its own (ssh, cloud, local without readLocal) waits for the sweep.
+    }
+
+    // Opening a chat marks it seen. A focused chat the list does not hold yet is fetched at once.
     const focus = host.state.focusedStoredSessionId
 
     if (focus && typeof focus.subscribe === 'function') {
-      ctx.onDispose(focus.subscribe(id => store.clearSeen(currentKeyFor(queryClient.getQueryData(SESSIONS_KEY)), id)))
+      ctx.onDispose(
+        focus.subscribe(id => {
+          const data = queryClient.getQueryData(SESSIONS_KEY)
+          store.clearSeen(currentKeyFor(data), id)
+
+          if (id && data && !listHolds(data, id)) {
+            const focusOwner = atomValue('focusedSessionOwner')
+            const owner = focusOwner ? openGatewayOwner(data.agents ?? {}, focusOwner.connectionId, focusOwner.profile) : openOwnerFor(data)
+            refreshListFor(owner, 0)
+          }
+        })
+      )
     }
 
     ctx.onEvent('*', event => {
@@ -1901,7 +2106,7 @@ export default {
       }
 
       if (refresh.sessions) {
-        cancelList = later(cancelList, SESSIONS_KEY, 1500)
+        refreshListFor(listOwnerFor(event, data?.agents, owner), LIST_REFRESH_MS)
       }
     })
     ctx.onDispose(() => {

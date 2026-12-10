@@ -1375,7 +1375,10 @@ const CSS = `
 .sss-spin{color:var(--ui-accent);font-size:0.875rem}
 .sss-row-status{flex-shrink:0;font-size:11px;color:var(--ui-text-tertiary)}
 .sss-row[data-bucket=working] .sss-row-status{color:var(--ui-accent)}
-.sss-row[data-bucket=needs-input] .sss-row-status,.sss-row[data-bucket=errored] .sss-row-status{color:var(--ui-text-primary);font-weight:600}
+.sss-row[data-bucket=needs-input] .sss-row-status,.sss-row[data-bucket=errored] .sss-row-status{font-weight:600}
+.sss-row[data-bucket=needs-input] .sss-row-status{color:var(--portal-status-attention,var(--ui-status-warning))}
+.sss-row[data-bucket=errored] .sss-row-status{color:var(--portal-text-danger,var(--dt-destructive))}
+.sss-row[data-bucket=unread] .sss-row-status{color:var(--ui-success)}
 .sss-footer{display:flex;flex-direction:column;gap:2px;padding:6px 8px;border-top:1px solid var(--ui-stroke-secondary);font-size:11px;color:var(--ui-text-quaternary)}
 `
 

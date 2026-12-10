@@ -318,3 +318,13 @@ describe('row right-click menu', () => {
     assert.deepEqual(rowMenuActions({ connection_id: 'harbor' }, 'harbor', undefined), { open: true, openTab: true, pin: false, color: false })
   })
 })
+
+describe('status label colors match core dots', () => {
+  test('Needs input amber, Errored danger, Unread success, Working accent', async () => {
+    const source = (await import('node:fs')).readFileSync(new URL('../desktop/plugin.js', import.meta.url), 'utf8')
+    assert.match(source, /data-bucket=needs-input\] \.sss-row-status\{color:var\(--portal-status-attention,var\(--ui-status-warning\)\)\}/)
+    assert.match(source, /data-bucket=errored\] \.sss-row-status\{color:var\(--portal-text-danger,var\(--dt-destructive\)\)\}/)
+    assert.match(source, /data-bucket=unread\] \.sss-row-status\{color:var\(--ui-success\)\}/)
+    assert.match(source, /data-bucket=working\] \.sss-row-status\{color:var\(--ui-accent\)\}/)
+  })
+})

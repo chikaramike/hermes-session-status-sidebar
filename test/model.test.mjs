@@ -215,8 +215,12 @@ describe('listableRows', () => {
     assert.deepEqual(listableRows(rows).map(r => r.title ?? r.id), ['first', 'other'])
   })
 
-  test('the fixture is all listable', () => {
-    assert.equal(listableRows(FIXTURE).length, FIXTURE.length)
+  test('hides empty drafts like the core Chats list', () => {
+    assert.deepEqual(listableRows([row({ id: 'empty', message_count: 0 }), row({ id: 'none', message_count: undefined }), row({ id: 'used' })]).map(r => r.id), ['none', 'used'])
+  })
+
+  test('the fixture minus its empty drafts is listable', () => {
+    assert.equal(listableRows(FIXTURE).length, FIXTURE.filter(r => r.message_count !== 0).length)
   })
 })
 

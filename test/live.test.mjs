@@ -3,6 +3,8 @@ import { describe, test } from 'node:test'
 
 import {
   buildLive,
+  collectLive,
+  liveProfiles,
   invalidationFor,
   nextErrored,
   parseActiveList,
@@ -102,5 +104,45 @@ describe('invalidationFor', () => {
     assert.deepEqual(invalidationFor('sessions.changed'), { live: false, sessions: true })
     assert.deepEqual(invalidationFor('message.delta'), { live: false, sessions: false })
     assert.deepEqual(invalidationFor(undefined), { live: false, sessions: false })
+  })
+})
+
+describe('liveProfiles and collectLive', () => {
+  test('asks only local agents with a recently active chat, plus the focused profile', () => {
+    const rows = [
+      { id: 'a', backend_profile: 'study-buddy', connection_id: 'local', is_active: true },
+      { id: 'b', backend_profile: 'atlas', connection_id: 'local', is_active: false },
+      { id: 'c', backend_profile: 'wren', connection_id: 'studio', is_active: true },
+      { id: 'd', backend_profile: 'study-buddy', connection_id: 'local', is_active: true }
+    ]
+    assert.deepEqual(liveProfiles(rows, 'builder'), ['builder', 'study-buddy'])
+    assert.deepEqual(liveProfiles([], null), [])
+  })
+
+  test('merges every profile\'s active list and skips failures', async () => {
+    const asked = []
+    const api = {
+      requestProfile: async (profile, method) => {
+        asked.push([profile, method])
+        if (profile === 'broken') throw new Error('down')
+        return { sessions: [{ id: `rt-${profile}`, session_key: `stored-${profile}`, status: profile === 'study-buddy' ? 'waiting' : 'working' }] }
+      }
+    }
+    const active = await collectLive(api, ['builder', 'study-buddy', 'broken'])
+    assert.deepEqual(asked.map(a => a[1]), ['session.active_list', 'session.active_list', 'session.active_list'])
+    assert.deepEqual([...active.waiting], ['stored-study-buddy'])
+    assert.deepEqual([...active.working], ['stored-builder'])
+    assert.equal(active.byRuntime['rt-study-buddy'], 'stored-study-buddy')
+  })
+
+  test('falls back to the active gateway when requestProfile is missing', async () => {
+    const api = { request: async () => ({ sessions: [{ id: 'x', status: 'waiting' }] }) }
+    assert.deepEqual([...(await collectLive(api, ['atlas'])).waiting], ['x'])
+  })
+
+  test('throws only when every profile fails, so the panel can say live status is unavailable', async () => {
+    const api = { requestProfile: async () => { throw new Error('down') } }
+    await assert.rejects(collectLive(api, ['a', 'b']))
+    assert.equal((await collectLive(api, [])).waiting.size, 0)
   })
 })

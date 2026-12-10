@@ -123,7 +123,8 @@ test('the next-chat command opens the most urgent chat, or says nothing needs yo
   Object.assign(host, {
     agents: async () => ({ agents: [{ connectionId: 'local', connectionKind: 'local', profile: 'atlas' }] }),
     listPersistedSessions: async () => ({ sessions: rows }),
-    request: async method => (method === 'session.active_list' ? { sessions: [{ id: 'rt-w', session_key: 'waiting', status: 'waiting' }] } : {}),
+    requestProfile: async (_profile, method) => (method === 'session.active_list' ? { sessions: [{ id: 'rt-w', session_key: 'waiting', status: 'waiting' }] } : {}),
+    state: { ...host.state, profile: { get: () => 'atlas' } },
     openSession: async (id, options) => opened.push([id, options]),
     notify: note => notes.push(note)
   })
@@ -138,7 +139,7 @@ test('the next-chat command opens the most urgent chat, or says nothing needs yo
     assert.deepEqual(opened, [['waiting', { intent: 'in-place', profile: 'atlas' }]])
 
     rows = [{ id: 'idle', message_count: 3, last_active: 50, source: 'desktop' }]
-    host.request = async () => ({ sessions: [] })
+    host.requestProfile = async () => ({ sessions: [] })
     run()
     await new Promise(resolve => setTimeout(resolve, 20))
     assert.equal(opened.length, 1)

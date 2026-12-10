@@ -205,7 +205,8 @@ export function listableRows(rows) {
   const seen = new Set()
 
   return rows.filter(row => {
-    if (NON_CHAT_SOURCES.has(normalizeSource(row.source)) || row.archived || row.hidden || seen.has(row.id)) {
+    // message_count 0 = an empty draft; core's Chats list hides those too.
+    if (NON_CHAT_SOURCES.has(normalizeSource(row.source)) || row.archived || row.hidden || row.message_count === 0 || seen.has(row.id)) {
       return false
     }
 
@@ -399,6 +400,40 @@ export function parseActiveList(result) {
   }
 
   return { byRuntime, waiting, working }
+}
+
+/**
+ * Local profiles whose gateway should be asked for live status: each agent
+ * runs its own gateway, so one `session.active_list` only sees one agent.
+ * Only agents with a recently active chat are asked (plus the focused one),
+ * so idle agents' backends are never woken.
+ */
+export function liveProfiles(rows, focusedProfile) {
+  const profiles = new Set(focusedProfile ? [focusedProfile] : [])
+
+  for (const row of rows) {
+    if (row.is_active && (row.connection_id || 'local') === 'local' && row.backend_profile) {
+      profiles.add(row.backend_profile)
+    }
+  }
+
+  return [...profiles].sort()
+}
+
+/** Merge `session.active_list` from each profile's gateway. Throws only if every profile fails. */
+export async function collectLive(api, profiles) {
+  const ask = profile =>
+    typeof api.requestProfile === 'function'
+      ? api.requestProfile(profile, 'session.active_list', {})
+      : api.request('session.active_list', {})
+  const settled = await Promise.allSettled(profiles.map(ask))
+  const ok = settled.filter(result => result.status === 'fulfilled')
+
+  if (profiles.length > 0 && ok.length === 0) {
+    throw settled[0].reason
+  }
+
+  return parseActiveList({ sessions: ok.flatMap(result => (Array.isArray(result.value?.sessions) ? result.value.sessions : [])) })
 }
 
 /** Errored runtime ids: an `error` event marks a session, its next `message.start` clears it. */
@@ -689,7 +724,6 @@ const CSS = `
 .sss-panel{display:flex;flex-direction:column;height:100%;min-height:0;font-size:12px;color:var(--ui-text-secondary)}
 .sss-header{display:flex;flex-direction:column;gap:6px;padding:8px;border-bottom:1px solid var(--ui-stroke-secondary)}
 .sss-header-row{display:flex;align-items:center;gap:6px;min-width:0}
-.sss-title{flex:1;min-width:0;font-weight:600;color:var(--ui-text-primary)}
 .sss-switch{display:flex;align-items:center;gap:6px;margin-left:auto;cursor:pointer;color:var(--ui-text-secondary);font-size:11px;white-space:nowrap}
 .sss-filter-item{display:flex;align-items:center;gap:6px}
 .sss-body{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:4px}
@@ -719,7 +753,9 @@ const SESSIONS_KEY = [ID, 'sessions']
 const LIVE_KEY = [ID, 'live']
 
 const loadSessions = () => collectSessions(host)
-const loadLive = async () => parseActiveList(await host.request('session.active_list', {}))
+const focusedProfile = () => host.state.focusedSessionProfile?.get?.() || host.state.profile?.get?.() || null
+// One active list per agent gateway that may hold a live chat (see liveProfiles).
+const loadLive = () => collectLive(host, liveProfiles(queryClient.getQueryData(SESSIONS_KEY)?.rows ?? [], focusedProfile()))
 
 function useSessions() {
   return useQuery({ queryKey: SESSIONS_KEY, queryFn: loadSessions, staleTime: 10000, refetchInterval: 30000 })
@@ -809,14 +845,8 @@ function StatusFilter({ prefs, store, t }) {
 function Header({ prefs, store, needsYou, t }) {
   return jsxs('div', {
     className: 'sss-header',
+    // No inner title: the tab already names the panel.
     children: [
-      jsxs('div', {
-        className: 'sss-header-row',
-        children: [
-          jsx('span', { className: 'sss-title', children: t('title') }),
-          needsYou > 0 && jsx(Badge, { variant: 'warn', size: 'xs', title: t('needsYouCount', needsYou), children: String(needsYou) })
-        ]
-      }),
       jsx(SegmentedControl, {
         options: GROUP_MODES.map(mode => ({ id: mode, label: t(`group.${mode}`) })),
         value: prefs.mode,
@@ -827,6 +857,7 @@ function Header({ prefs, store, needsYou, t }) {
         className: 'sss-header-row',
         children: [
           jsx(StatusFilter, { prefs, store, t }),
+          needsYou > 0 && jsx(Badge, { variant: 'warn', size: 'xs', title: t('needsYouCount', needsYou), children: String(needsYou) }),
           jsxs('label', {
             className: 'sss-switch',
             children: [

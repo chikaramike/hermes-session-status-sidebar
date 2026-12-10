@@ -8,6 +8,7 @@ import { afterEach, describe, test } from 'node:test'
 import plugin, { buildLive, buildView, openOptions, sortRows } from '../desktop/plugin.js'
 
 const FIXTURE = JSON.parse(readFileSync(new URL('./fixtures/sessions.json', import.meta.url), 'utf8'))
+const LISTED = FIXTURE.filter(r => r.message_count !== 0)
 const OWNERS = {
   'agent:local:atlas': { key: 'agent:local:atlas', label: 'Atlas', connectionId: 'local', connectionLabel: 'This device', route: null, backendProfile: 'atlas' },
   'agent:studio-laptop:wren': {
@@ -129,7 +130,7 @@ describe('panel render', () => {
       store.setPrefs({ mode })
       const text = walk(pane.render())
       const rows = text.filter(item => item === '<RowButton>').length
-      assert.equal(rows, FIXTURE.length, `${mode}: one row per chat`)
+      assert.equal(rows, LISTED.length, `${mode}: one row per listed chat`)
       assert.ok(text.includes('unavailable.asleep'), `${mode}: asleep note`)
       assert.ok(text.includes('liveUnavailable'), `${mode}: live note`)
       assert.ok(!text.some(item => /undefined/.test(item)), `${mode}: no undefined text`)
@@ -139,7 +140,7 @@ describe('panel render', () => {
     store.toggleCollapsed('messaging')
     store.setPrefs({ mode: 'agents' })
     const collapsedRows = walk(pane.render()).filter(item => item === '<RowButton>').length
-    assert.equal(collapsedRows, FIXTURE.length - FIXTURE.filter(r => ['telegram', 'discord'].includes(r.source)).length)
+    assert.equal(collapsedRows, LISTED.length - LISTED.filter(r => ['telegram', 'discord'].includes(r.source)).length)
     dispose()
   })
 })
@@ -148,7 +149,7 @@ describe('buildView and openOptions', () => {
   test('buildView counts what needs you before filtering', () => {
     const live = buildLive(undefined, new Set(['fixture-02']), {})
     const view = buildView(FIXTURE, live, { mode: 'sessions', buckets: ['idle'], needsYouOnly: false })
-    const needsYou = sortRows(FIXTURE, live).filter(e => ['needs-input', 'errored', 'unread'].includes(e.bucket)).length
+    const needsYou = sortRows(LISTED, live).filter(e => ['needs-input', 'errored', 'unread'].includes(e.bucket)).length
     assert.equal(view.needsYou, needsYou)
     assert.ok(view.groups[0].entries.every(e => e.bucket === 'idle'))
   })

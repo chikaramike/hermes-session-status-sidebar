@@ -636,6 +636,50 @@ const EN = {
   }
 }
 
+const JA = {
+  title: 'ステータス',
+  paneTitle: 'チャットの状態',
+  group: {
+    agents: 'エージェント',
+    sessions: 'セッション',
+    projects: 'プロジェクト',
+    noProject: 'プロジェクトなし',
+    messaging: 'メッセージング',
+    all: 'すべてのチャット'
+  },
+  status: {
+    'needs-input': '入力待ち',
+    errored: 'エラー',
+    unread: '未読',
+    working: '実行中',
+    draft: '下書き',
+    idle: '待機中'
+  },
+  filter: {
+    all: 'すべての状態',
+    some: (count, total) => `${total} 件中 ${count} 件の状態`,
+    reset: 'すべての状態を表示',
+    needsYou: '要対応のみ'
+  },
+  needsYouCount: count => `要対応のチャット ${count} 件`,
+  loading: 'チャットを読み込み中',
+  loadError: 'チャットを読み込めませんでした。',
+  retry: '再試行',
+  empty: 'チャットはまだありません。',
+  emptyFiltered: 'この条件に合うチャットはありません。',
+  untitled: '無題のチャット',
+  unavailable: {
+    asleep: label => `${label} はスリープ中のため、そのチャットは表示されません。`,
+    unreachable: label => `${label} に接続できないため、そのチャットは表示されません。`
+  },
+  liveUnavailable: 'ライブの状態を取得できません。保存済みの状態のみ表示しています。',
+  openFailed: 'チャットを開けませんでした。',
+  next: {
+    command: '次の要対応チャット',
+    nothing: '今、対応が必要なチャットはありません。'
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Styles: disk plugins are not scanned by Tailwind, so layout lives here.
 // Theme variables only, never hardcoded colors.
@@ -953,7 +997,7 @@ export default {
   description: 'Every chat sorted by status (needs input, errored, unread, working) across agents and projects.',
   defaultEnabled: false,
   register(ctx) {
-    ctx.i18n.register({ en: EN })
+    ctx.i18n.register({ en: EN, ja: JA })
 
     const store = createStore(ctx)
 

@@ -342,6 +342,100 @@ export async function collectProjects(api, profiles) {
 }
 
 // ---------------------------------------------------------------------------
+// Live state: runtime ids (events, busy map) -> stored ids (rows).
+// ---------------------------------------------------------------------------
+
+/**
+ * Parse `session.active_list`: each live chat's runtime `id`, stored id
+ * (`session_key`) and `status` (waiting = an approval or question is pending).
+ */
+export function parseActiveList(result) {
+  const byRuntime = {}
+  const waiting = new Set()
+  const working = new Set()
+
+  for (const item of Array.isArray(result?.sessions) ? result.sessions : []) {
+    if (!item || typeof item.id !== 'string') {
+      continue
+    }
+
+    const stored = typeof item.session_key === 'string' && item.session_key ? item.session_key : item.id
+    byRuntime[item.id] = stored
+
+    if (item.status === 'waiting') {
+      waiting.add(stored)
+    } else if (item.status === 'working' || item.status === 'starting') {
+      working.add(stored)
+    }
+  }
+
+  return { byRuntime, waiting, working }
+}
+
+/** Errored runtime ids: an `error` event marks a session, its next `message.start` clears it. */
+export function nextErrored(errored, event) {
+  const sessionId = event && typeof event.session_id === 'string' ? event.session_id : null
+
+  if (!sessionId) {
+    return errored
+  }
+
+  if (event.type === 'error' && !errored.has(sessionId)) {
+    return new Set(errored).add(sessionId)
+  }
+
+  if (event.type === 'message.start' && errored.has(sessionId)) {
+    const next = new Set(errored)
+    next.delete(sessionId)
+
+    return next
+  }
+
+  return errored
+}
+
+const toStored = (active, runtimeId) => active?.byRuntime?.[runtimeId] ?? runtimeId
+
+/** The live sets `statusBucket` reads, keyed by stored session id. */
+export function buildLive(active, erroredRuntime, busyBySession) {
+  const busy = new Set(active?.working ?? [])
+
+  for (const [runtimeId, isBusy] of Object.entries(busyBySession || {})) {
+    if (isBusy) {
+      busy.add(toStored(active, runtimeId))
+    }
+  }
+
+  return {
+    needsInput: new Set(active?.waiting ?? []),
+    errored: new Set([...(erroredRuntime || [])].map(runtimeId => toStored(active, runtimeId))),
+    busy
+  }
+}
+
+/** Poll the live list faster while something is working or waiting. */
+export function pollInterval(active) {
+  return active && (active.waiting.size > 0 || active.working.size > 0) ? 5000 : 15000
+}
+
+const LIVE_EVENTS = new Set([
+  'approval.cancelled',
+  'approval.settled',
+  'clarify.request',
+  'clarify.settled',
+  'connection.request',
+  'error',
+  'message.complete',
+  'message.start'
+])
+const LIST_EVENTS = new Set(['error', 'message.complete', 'sessions.changed'])
+
+/** Which queries a gateway event should refresh. */
+export function invalidationFor(type) {
+  return { live: LIVE_EVENTS.has(type), sessions: LIST_EVENTS.has(type) }
+}
+
+// ---------------------------------------------------------------------------
 // Plugin entry
 // ---------------------------------------------------------------------------
 

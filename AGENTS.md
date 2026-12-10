@@ -4,13 +4,13 @@ Instructions for AI coding agents working in this repository. Human contributors
 
 ## Purpose
 
-Session Status Sidebar is a Hermes Desktop plugin. It shows one panel listing chats from all agents and projects, sorted by status (Needs input, Errored, Unread, Working, Status unavailable, Draft, Idle). Clicking a row opens that chat in the center workspace while the panel stays open. It is a community stopgap for the feature request [NousResearch/hermes-agent#167238](https://github.com/NousResearch/hermes-agent/issues/167238).
+Session Status Sidebar is a Hermes Desktop plugin. It shows one panel listing chats from all agents and projects, sorted by status (Needs input, Errored, Unread, Working, Draft, Idle, Status unavailable). Clicking a row opens that chat in the center workspace while the panel stays open. It is a community stopgap for the feature request [NousResearch/hermes-agent#167238](https://github.com/NousResearch/hermes-agent/issues/167238).
 
 Status: pre-release, not yet in the plugin catalog. `desktop/plugin.js` registers the pane, a palette command and a keybind action, and ships with `defaultEnabled: false`.
 
 Design rules that tests enforce:
 
-- Live status is read only from the gateway the window already has open (`host.request`). Never call `host.requestProfile` for status: it may start a stopped agent backend. Agents that are not read show "Status unavailable", never Idle.
+- Live status for the open agent comes from the window's gateway (`host.request`). Other agents are read with `host.requestProfile` only when they are on a remote (URL) connection whose chat list loaded (`remoteLiveOwners`): such a request starts no process and the server answers only for agents it serves. Never call `host.requestProfile` for ssh or cloud agents, or for agents on this device unless the user turned on the readLocal switch (off by default): it may start or wake a backend. Agents that are not read, or whose read fails, show "Status unavailable", never Idle.
 - Status identity is connection + profile + stored chat id (`rowKey`) for dedup, status sets, unseen storage and focus matching.
 - A successful list response that carries `errors` or `storage` problems is shown as degraded, never as an empty list.
 - Parity with core's Chats sidebar for live ownership: an unlabelled live item or event is credited by chat id to the one collected owner on the open connection that holds that id. When two or more collected owners share the id, those rows render "Status unavailable". Items and events that name a profile (and connection) go to that owner. Ambiguity never creates or keeps Unread.

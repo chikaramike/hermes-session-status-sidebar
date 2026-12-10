@@ -2,12 +2,60 @@
  * Session Status Sidebar: a Hermes Desktop panel that lists every chat sorted
  * by status (needs input, errored, unread, working) across agents and projects.
  *
- * Early scaffold: registers nothing yet. Off by default.
- * See README.md and https://github.com/NousResearch/hermes-agent/issues/167238
+ * Early: the model below is tested; the panel is not registered yet. Off by
+ * default. See README.md and https://github.com/NousResearch/hermes-agent/issues/167238
  *
  * Plain ESM, loaded uncompiled. Only `@hermes/plugin-sdk`, `react` and
  * `react/jsx-runtime` may be imported.
  */
+
+// ---------------------------------------------------------------------------
+// Model: pure functions, no SDK or React. Unit-tested under Node (test/).
+// ---------------------------------------------------------------------------
+
+/** Status buckets, most urgent first. Unread ranks above Working on purpose
+ *  (the issue's order), which differs from core's order. */
+export const STATUS_ORDER = Object.freeze(['needs-input', 'errored', 'unread', 'working', 'draft', 'idle'])
+
+export const RANK = Object.freeze(Object.fromEntries(STATUS_ORDER.map((bucket, index) => [bucket, index])))
+
+const has = (set, id) => Boolean(set && typeof set.has === 'function' && set.has(id))
+
+/**
+ * The status bucket for one stored session row.
+ * @param {object} row  A row from `host.listPersistedSessions`.
+ * @param {{ needsInput?: Set<string>, errored?: Set<string>, busy?: Set<string> }} [live]
+ *   Session ids seen live in this window.
+ */
+export function statusBucket(row, live) {
+  const state = live || {}
+
+  if (has(state.needsInput, row.id)) {
+    return 'needs-input'
+  }
+
+  if (has(state.errored, row.id)) {
+    return 'errored'
+  }
+
+  if (row.unread) {
+    return 'unread'
+  }
+
+  if (has(state.busy, row.id) || row.is_active) {
+    return 'working'
+  }
+
+  if (!row.message_count) {
+    return 'draft'
+  }
+
+  return 'idle'
+}
+
+// ---------------------------------------------------------------------------
+// Plugin entry
+// ---------------------------------------------------------------------------
 
 export default {
   id: 'session-status-sidebar',

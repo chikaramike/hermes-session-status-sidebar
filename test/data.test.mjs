@@ -134,3 +134,15 @@ describe('collectProjects', () => {
     assert.deepEqual(await collectProjects({}, ['atlas']), {})
   })
 })
+
+describe('collectSessions live routes', () => {
+  test('every agent gets a route descriptor for live status, from the registry when it has one', async () => {
+    const registered = { connectionId: 'local', mode: 'local', profile: 'atlas', targetProfile: 'atlas', primary: true }
+    const api = fakeApi({ agents: [LOCAL, LOCAL_2, REMOTE], routes: [registered] })
+    const { agents } = await collectSessions(api)
+    assert.equal(agents[agentKey('local', 'atlas')].liveRoute, registered)
+    assert.deepEqual(agents[agentKey('local', 'juniper')].liveRoute, { connectionId: 'local', mode: 'local', profile: 'juniper', targetProfile: 'juniper' })
+    assert.deepEqual(agents[agentKey('studio', 'wren')].liveRoute, { connectionId: 'studio', mode: 'remote', profile: 'wren', targetProfile: 'default' })
+    assert.equal(agents[agentKey('local', 'atlas')].route, null, 'chat listing still uses the local null route')
+  })
+})

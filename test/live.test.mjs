@@ -4,7 +4,7 @@ import { describe, test } from 'node:test'
 import {
   buildLive,
   collectLive,
-  liveProfiles,
+  liveRoutes,
   invalidationFor,
   nextErrored,
   parseActiveList,
@@ -107,29 +107,48 @@ describe('invalidationFor', () => {
   })
 })
 
-describe('liveProfiles and collectLive', () => {
-  test('asks only local agents with a recently active chat, plus the focused profile', () => {
+describe('liveRoutes and collectLive', () => {
+  const LOCAL_ROUTE = name => ({ connectionId: 'local', mode: 'local', profile: name, targetProfile: name })
+  const owners = {
+    'agent:local:builder': { key: 'agent:local:builder', connectionId: 'local', profile: 'builder', liveRoute: LOCAL_ROUTE('builder') },
+    'agent:local:study-buddy': { key: 'agent:local:study-buddy', connectionId: 'local', profile: 'study-buddy', liveRoute: LOCAL_ROUTE('study-buddy') },
+    'agent:local:atlas': { key: 'agent:local:atlas', connectionId: 'local', profile: 'atlas', liveRoute: LOCAL_ROUTE('atlas') },
+    'agent:studio:wren': { key: 'agent:studio:wren', connectionId: 'studio', profile: 'wren', liveRoute: { connectionId: 'studio', mode: 'remote', profile: 'wren', targetProfile: 'wren' } }
+  }
+
+  test('routes for local agents with a recently active chat, plus the focused agent; never remote ones', () => {
     const rows = [
-      { id: 'a', backend_profile: 'study-buddy', connection_id: 'local', is_active: true },
-      { id: 'b', backend_profile: 'atlas', connection_id: 'local', is_active: false },
-      { id: 'c', backend_profile: 'wren', connection_id: 'studio', is_active: true },
-      { id: 'd', backend_profile: 'study-buddy', connection_id: 'local', is_active: true }
+      { id: 'a', profile: 'study-buddy', connection_id: 'local', is_active: true },
+      { id: 'b', profile: 'atlas', connection_id: 'local', is_active: false },
+      { id: 'c', profile: 'wren', connection_id: 'studio', is_active: true },
+      { id: 'd', profile: 'study-buddy', connection_id: 'local', is_active: true }
     ]
-    assert.deepEqual(liveProfiles(rows, 'builder'), ['builder', 'study-buddy'])
-    assert.deepEqual(liveProfiles([], null), [])
+    assert.deepEqual(liveRoutes(rows, owners, 'builder').map(r => r.profile), ['builder', 'study-buddy'])
+    assert.deepEqual(liveRoutes([], owners, null), [])
+    assert.deepEqual(liveRoutes(rows, {}, 'builder'), [])
   })
 
-  test('merges every profile\'s active list and skips failures', async () => {
-    const asked = []
-    const api = {
-      requestProfile: async (profile, method) => {
-        asked.push([profile, method])
-        if (profile === 'broken') throw new Error('down')
-        return { sessions: [{ id: `rt-${profile}`, session_key: `stored-${profile}`, status: profile === 'study-buddy' ? 'waiting' : 'working' }] }
+  // The real SDK refuses a bare profile name once a second connection exists
+  // (sdk/profile-request.ts): only route descriptors are accepted.
+  const strictApi = (answer, asked = []) => ({
+    asked,
+    requestProfile: async (route, method) => {
+      if (typeof route === 'string') {
+        throw new Error(`Profile "${route}" requires a route descriptor from host.profileRoutes()`)
       }
+      asked.push([route.profile, method])
+      return answer(route.profile)
     }
-    const active = await collectLive(api, ['builder', 'study-buddy', 'broken'])
-    assert.deepEqual(asked.map(a => a[1]), ['session.active_list', 'session.active_list', 'session.active_list'])
+  })
+
+  test('asks each route with a descriptor and merges the lists, skipping failures', async () => {
+    const api = strictApi(profile => {
+      if (profile === 'atlas') throw new Error('down')
+      return { sessions: [{ id: `rt-${profile}`, session_key: `stored-${profile}`, status: profile === 'study-buddy' ? 'waiting' : 'working' }] }
+    })
+    const routes = ['builder', 'study-buddy', 'atlas'].map(name => owners[`agent:local:${name}`].liveRoute)
+    const active = await collectLive(api, routes)
+    assert.deepEqual(api.asked.map(a => a[1]), ['session.active_list', 'session.active_list', 'session.active_list'])
     assert.deepEqual([...active.waiting], ['stored-study-buddy'])
     assert.deepEqual([...active.working], ['stored-builder'])
     assert.equal(active.byRuntime['rt-study-buddy'], 'stored-study-buddy')
@@ -137,12 +156,20 @@ describe('liveProfiles and collectLive', () => {
 
   test('falls back to the active gateway when requestProfile is missing', async () => {
     const api = { request: async () => ({ sessions: [{ id: 'x', status: 'waiting' }] }) }
-    assert.deepEqual([...(await collectLive(api, ['atlas'])).waiting], ['x'])
+    assert.deepEqual([...(await collectLive(api, [LOCAL_ROUTE('atlas')])).waiting], ['x'])
   })
 
-  test('throws only when every profile fails, so the panel can say live status is unavailable', async () => {
-    const api = { requestProfile: async () => { throw new Error('down') } }
-    await assert.rejects(collectLive(api, ['a', 'b']))
+  test('throws only when every route fails, with each error, so the panel can say why', async () => {
+    const api = { requestProfile: async route => { throw new Error(`down ${route.profile}`) } }
+    await assert.rejects(collectLive(api, [LOCAL_ROUTE('a'), LOCAL_ROUTE('b')]), /a: down a \| b: down b/)
     assert.equal((await collectLive(api, [])).waiting.size, 0)
+  })
+})
+
+describe('question and tool events refresh live status', () => {
+  test('tool.start, tool.complete and request.cancel refresh the live list', () => {
+    for (const type of ['tool.start', 'tool.complete', 'request.cancel', 'session.info']) {
+      assert.deepEqual(invalidationFor(type), { live: true, sessions: false }, type)
+    }
   })
 })

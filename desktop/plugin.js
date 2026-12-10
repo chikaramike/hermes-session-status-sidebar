@@ -266,6 +266,25 @@ export function routeFor(agent, routes) {
 const backendProfileOf = agent => String(agent?.targetProfile || agent?.profile || '').trim() || 'default'
 
 /**
+ * A route descriptor for `host.requestProfile`, local agents included: once a
+ * second connection is registered, the SDK refuses a bare profile name
+ * (sdk/profile-request.ts). Prefers the registry's own route.
+ */
+export function liveRouteFor(agent, routes) {
+  const connectionId = agent.connectionId || 'local'
+  const match = (routes || []).find(route => route.connectionId === connectionId && route.profile === agent.profile)
+
+  return (
+    match ?? {
+      connectionId,
+      mode: agent.connectionKind === 'local' || connectionId === 'local' ? 'local' : 'remote',
+      profile: agent.profile,
+      targetProfile: backendProfileOf(agent)
+    }
+  )
+}
+
+/**
  * Read every agent's stored chats. An agent that fails is listed in
  * `unavailable` (once per remote connection) and is never retried on the
  * local route: that fallback re-reads this machine's chats under the wrong
@@ -277,7 +296,8 @@ export async function collectSessions(api) {
   const agents = Array.isArray(roster) ? roster : Array.isArray(roster?.agents) ? roster.agents : []
   let routes = []
 
-  if (typeof api.profileRoutes === 'function' && agents.some(agent => agent.connectionKind !== 'local')) {
+  // Always read the registry: live-status calls need a route descriptor for every agent.
+  if (typeof api.profileRoutes === 'function') {
     try {
       routes = (await api.profileRoutes()) || []
     } catch {
@@ -316,7 +336,8 @@ export async function collectSessions(api) {
       label: agent.profileMetadata?.display_name || agent.handle || agent.profile,
       profile: agent.profile,
       backendProfile,
-      route
+      route,
+      liveRoute: liveRouteFor(agent, routes)
     }
 
     if (reason) {
@@ -403,34 +424,43 @@ export function parseActiveList(result) {
 }
 
 /**
- * Local profiles whose gateway should be asked for live status: each agent
- * runs its own gateway, so one `session.active_list` only sees one agent.
- * Only agents with a recently active chat are asked (plus the focused one),
- * so idle agents' backends are never woken.
+ * Routes whose gateway should be asked for live status: each agent runs its
+ * own gateway, so one `session.active_list` only sees one agent. Only local
+ * agents with a recently active chat are asked (plus the focused agent), so
+ * idle agents' backends and remote machines are never woken.
  */
-export function liveProfiles(rows, focusedProfile) {
-  const profiles = new Set(focusedProfile ? [focusedProfile] : [])
+export function liveRoutes(rows, owners, focusedProfile) {
+  const keys = new Set()
+
+  if (focusedProfile) {
+    keys.add(agentKey('local', focusedProfile))
+  }
 
   for (const row of rows) {
-    if (row.is_active && (row.connection_id || 'local') === 'local' && row.backend_profile) {
-      profiles.add(row.backend_profile)
+    if (row.is_active && (row.connection_id || 'local') === 'local') {
+      keys.add(agentKey('local', row.profile))
     }
   }
 
-  return [...profiles].sort()
+  return [...keys]
+    .sort()
+    .map(key => owners?.[key]?.liveRoute)
+    .filter(Boolean)
 }
 
-/** Merge `session.active_list` from each profile's gateway. Throws only if every profile fails. */
-export async function collectLive(api, profiles) {
-  const ask = profile =>
+/** Merge `session.active_list` from each route's gateway. Throws only if every route fails. */
+export async function collectLive(api, routes) {
+  const ask = route =>
     typeof api.requestProfile === 'function'
-      ? api.requestProfile(profile, 'session.active_list', {})
+      ? api.requestProfile(route, 'session.active_list', {})
       : api.request('session.active_list', {})
-  const settled = await Promise.allSettled(profiles.map(ask))
+  const settled = await Promise.allSettled(routes.map(ask))
   const ok = settled.filter(result => result.status === 'fulfilled')
 
-  if (profiles.length > 0 && ok.length === 0) {
-    throw settled[0].reason
+  if (routes.length > 0 && ok.length === 0) {
+    const reasons = settled.map((result, i) => `${routes[i].profile}: ${errorText(result.reason)}`)
+
+    throw new Error(reasons.join(' | '))
   }
 
   return parseActiveList({ sessions: ok.flatMap(result => (Array.isArray(result.value?.sessions) ? result.value.sessions : [])) })
@@ -490,7 +520,13 @@ const LIVE_EVENTS = new Set([
   'connection.request',
   'error',
   'message.complete',
-  'message.start'
+  'message.start',
+  // A clarify question arrives as a server request, not an event plugins hear;
+  // the tool events around it are the earliest signal to re-read live status.
+  'request.cancel',
+  'session.info',
+  'tool.complete',
+  'tool.start'
 ])
 const LIST_EVENTS = new Set(['error', 'message.complete', 'sessions.changed'])
 
@@ -754,8 +790,9 @@ const LIVE_KEY = [ID, 'live']
 
 const loadSessions = () => collectSessions(host)
 const focusedProfile = () => host.state.focusedSessionProfile?.get?.() || host.state.profile?.get?.() || null
-// One active list per agent gateway that may hold a live chat (see liveProfiles).
-const loadLive = () => collectLive(host, liveProfiles(queryClient.getQueryData(SESSIONS_KEY)?.rows ?? [], focusedProfile()))
+// One active list per agent gateway that may hold a live chat (see liveRoutes).
+const loadLiveFor = data => collectLive(host, liveRoutes(data?.rows ?? [], data?.agents ?? {}, focusedProfile()))
+const loadLive = () => loadLiveFor(queryClient.getQueryData(SESSIONS_KEY))
 
 function useSessions() {
   return useQuery({ queryKey: SESSIONS_KEY, queryFn: loadSessions, staleTime: 10000, refetchInterval: 30000 })
@@ -997,7 +1034,7 @@ async function openNextNeedsYou(store, t) {
     let active
 
     try {
-      active = await queryClient.ensureQueryData({ queryKey: LIVE_KEY, queryFn: loadLive })
+      active = await queryClient.ensureQueryData({ queryKey: LIVE_KEY, queryFn: () => loadLiveFor(sessions) })
     } catch {
       active = undefined
     }

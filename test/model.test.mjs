@@ -1,7 +1,19 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 
-import { RANK, STATUS_ORDER, sortRows, statusBucket } from '../desktop/plugin.js'
+import { readFileSync } from 'node:fs'
+
+import {
+  compareEntries,
+  groupRows,
+  isMessagingRow,
+  RANK,
+  STATUS_ORDER,
+  sortRows,
+  statusBucket
+} from '../desktop/plugin.js'
+
+const FIXTURE = JSON.parse(readFileSync(new URL('./fixtures/sessions.json', import.meta.url), 'utf8'))
 
 const live = (over = {}) => ({
   needsInput: new Set(),
@@ -93,5 +105,92 @@ describe('sortRows', () => {
     const rows = [row({ id: 'one', last_active: 1 }), row({ id: 'two', last_active: 2 })]
     sortRows(rows, live())
     assert.deepEqual(rows.map(r => r.id), ['one', 'two'])
+  })
+})
+
+describe('groupRows', () => {
+  const ids = entries => entries.map(entry => entry.row.id)
+
+  test('Sessions mode is one flat group in sort order', () => {
+    const sorted = sortRows(FIXTURE, live())
+    const groups = groupRows(sorted, 'sessions')
+    assert.equal(groups.length, 1)
+    assert.equal(groups[0].kind, 'all')
+    assert.deepEqual(ids(groups[0].entries), ids(sorted))
+  })
+
+  test('an agent with one Needs input chat outranks an agent with five Working chats', () => {
+    const rows = [
+      ...[1, 2, 3, 4, 5].map(n => row({ id: `busy-${n}`, profile: 'juniper', is_active: true, last_active: 9000 + n })),
+      row({ id: 'asks', profile: 'atlas', last_active: 1 })
+    ]
+    const groups = groupRows(sortRows(rows, live({ needsInput: new Set(['asks']) })), 'agents')
+    assert.deepEqual(groups.map(group => group.key), ['agent:local:atlas', 'agent:local:juniper'])
+    assert.equal(groups[0].rank, RANK['needs-input'])
+    assert.deepEqual(groups[1].counts, { working: 5 })
+  })
+
+  test('agents on different connections stay separate', () => {
+    const rows = [row({ id: 'a', profile: 'wren', connection_id: 'local' }), row({ id: 'b', profile: 'wren', connection_id: 'laptop' })]
+    const keys = groupRows(sortRows(rows, live()), 'agents').map(group => group.key).sort()
+    assert.deepEqual(keys, ['agent:laptop:wren', 'agent:local:wren'])
+  })
+
+  test('No project ranks like any other group', () => {
+    const rows = [
+      row({ id: 'p', project_id: 'garden-app', is_active: true }),
+      row({ id: 'none', project_id: null, unread: true })
+    ]
+    const groups = groupRows(sortRows(rows, live()), 'projects')
+    assert.deepEqual(groups.map(group => [group.key, group.projectId]), [['project:none', null], ['project:garden-app', 'garden-app']])
+  })
+
+  test('messaging sources go to one Messaging group in Agents and Projects modes', () => {
+    assert.equal(isMessagingRow(row({ source: 'telegram' })), true)
+    assert.equal(isMessagingRow(row({ source: 'Discord' })), true)
+    assert.equal(isMessagingRow(row({ source: 'desktop' })), false)
+    assert.equal(isMessagingRow(row({ source: null })), false)
+
+    const rows = [row({ id: 'tg', source: 'telegram', profile: 'atlas' }), row({ id: 'app', profile: 'atlas' })]
+    for (const mode of ['agents', 'projects']) {
+      const groups = groupRows(sortRows(rows, live()), mode)
+      const messaging = groups.find(group => group.kind === 'messaging')
+      assert.deepEqual(ids(messaging.entries), ['tg'], mode)
+    }
+  })
+
+  test('unknown mode falls back to Agents', () => {
+    const sorted = sortRows(FIXTURE, live())
+    assert.deepEqual(groupRows(sorted, 'nope'), groupRows(sorted, 'agents'))
+  })
+
+  test('fixture invariants hold in every mode and live state', () => {
+    const lives = [
+      live(),
+      live({ needsInput: new Set(['fixture-29', 'fixture-03']), errored: new Set(['fixture-17']) }),
+      live({ busy: new Set(FIXTURE.slice(0, 15).map(r => r.id)), needsInput: new Set(['fixture-30']) })
+    ]
+
+    for (const state of lives) {
+      const sorted = sortRows(FIXTURE, state)
+      for (const mode of ['agents', 'sessions', 'projects']) {
+        const groups = groupRows(sorted, mode)
+        const seen = groups.flatMap(group => ids(group.entries))
+        assert.equal(seen.length, FIXTURE.length, `${mode}: every row exactly once`)
+        assert.equal(new Set(seen).size, FIXTURE.length, `${mode}: no duplicates`)
+
+        for (const group of groups) {
+          for (let i = 1; i < group.entries.length; i++) {
+            assert.ok(compareEntries(group.entries[i - 1], group.entries[i]) <= 0, `${mode}/${group.key}: sorted`)
+          }
+          assert.equal(group.rank, Math.min(...group.entries.map(entry => entry.rank)), `${mode}/${group.key}: rank is most urgent chat`)
+          assert.equal(Object.values(group.counts).reduce((a, b) => a + b, 0), group.entries.length)
+        }
+
+        for (let i = 1; i < groups.length; i++) {
+          assert.ok(groups[i - 1].rank <= groups[i].rank, `${mode}: groups ordered by rank`)
+        }
+      }
+    }
   })
 })

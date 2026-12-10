@@ -79,6 +79,88 @@ export function sortRows(rows, live) {
     .sort(compareEntries)
 }
 
+/** External messaging platforms, mirroring core's MESSAGING_SESSION_SOURCE_IDS. */
+const MESSAGING_SOURCES = new Set([
+  'api_server',
+  'bluebubbles',
+  'dingtalk',
+  'discord',
+  'email',
+  'feishu',
+  'homeassistant',
+  'matrix',
+  'mattermost',
+  'photon',
+  'qqbot',
+  'signal',
+  'slack',
+  'sms',
+  'telegram',
+  'webhook',
+  'wecom',
+  'weixin',
+  'whatsapp',
+  'yuanbao'
+])
+
+const normalizeSource = source => (typeof source === 'string' ? source.trim().toLowerCase() : '')
+
+/** True for chats that arrive through a messaging platform (Telegram, Discord, ...). */
+export function isMessagingRow(row) {
+  return MESSAGING_SOURCES.has(normalizeSource(row.source))
+}
+
+export const GROUP_MODES = Object.freeze(['agents', 'sessions', 'projects'])
+
+function groupIdentity(row, mode) {
+  if (mode === 'sessions') {
+    return { key: 'all', kind: 'all' }
+  }
+
+  if (isMessagingRow(row)) {
+    return { key: 'messaging', kind: 'messaging' }
+  }
+
+  if (mode === 'projects') {
+    const projectId = row.project_id ?? null
+
+    return { key: `project:${projectId ?? 'none'}`, kind: 'project', projectId }
+  }
+
+  const connectionId = row.connection_id || 'local'
+
+  return { key: `agent:${connectionId}:${row.profile}`, kind: 'agent', connectionId, profile: row.profile }
+}
+
+/**
+ * Group sorted entries (from `sortRows`) by agent, project, or one flat list.
+ * Entries keep their sorted order inside a group. A group ranks by its most
+ * urgent chat, then its latest activity, then key.
+ * @param {{ row: object, bucket: string, rank: number }[]} sorted
+ * @param {'agents' | 'sessions' | 'projects'} mode  Unknown values mean 'agents'.
+ */
+export function groupRows(sorted, mode) {
+  const resolved = GROUP_MODES.includes(mode) ? mode : 'agents'
+  const groups = new Map()
+
+  for (const entry of sorted) {
+    const identity = groupIdentity(entry.row, resolved)
+    let group = groups.get(identity.key)
+
+    if (!group) {
+      group = { ...identity, entries: [], rank: Infinity, latest: 0, counts: {} }
+      groups.set(identity.key, group)
+    }
+
+    group.entries.push(entry)
+    group.rank = Math.min(group.rank, entry.rank)
+    group.latest = Math.max(group.latest, activityTime(entry.row))
+    group.counts[entry.bucket] = (group.counts[entry.bucket] || 0) + 1
+  }
+
+  return [...groups.values()].sort((a, b) => a.rank - b.rank || b.latest - a.latest || a.key.localeCompare(b.key))
+}
+
 // ---------------------------------------------------------------------------
 // Plugin entry
 // ---------------------------------------------------------------------------

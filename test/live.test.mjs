@@ -173,3 +173,17 @@ describe('question and tool events refresh live status', () => {
     }
   })
 })
+
+describe('stored activity flag vs live status', () => {
+  const row = { id: 'done', message_count: 4, is_active: true, last_active: 9 }
+
+  test('with live status known, a recently finished chat is not Working', () => {
+    const live = buildLive(parseActiveList({ sessions: [] }), new Set(), {})
+    assert.equal(live.known, true)
+    assert.equal(statusBucket(row, live), 'idle')
+  })
+
+  test('without live status, the stored flag is the fallback', () => {
+    assert.equal(statusBucket(row, buildLive(undefined, new Set(), {})), 'working')
+  })
+})

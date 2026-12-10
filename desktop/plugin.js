@@ -71,7 +71,8 @@ export function statusBucket(row, live) {
     return 'unread'
   }
 
-  if (has(state.busy, row.id) || row.is_active) {
+  // is_active is a stored "touched in the last 5 minutes" flag; trust it only when live status is unknown.
+  if (has(state.busy, row.id) || (!state.known && row.is_active)) {
     return 'working'
   }
 
@@ -501,6 +502,7 @@ export function buildLive(active, erroredRuntime, busyBySession) {
   }
 
   return {
+    known: Boolean(active),
     needsInput: new Set(active?.waiting ?? []),
     errored: new Set([...(erroredRuntime || [])].map(runtimeId => toStored(active, runtimeId))),
     busy

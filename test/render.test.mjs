@@ -151,11 +151,14 @@ describe('panel render', () => {
 
 describe('buildView and openOptions', () => {
   test('buildView counts what needs you before filtering', () => {
+    // No live coverage: chats with messages are Status unavailable, never Idle.
     const live = buildLive(undefined, new Set(['fixture-02']), {})
-    const view = buildView(FIXTURE, live, { mode: 'sessions', buckets: ['idle'], needsYouOnly: false })
+    const view = buildView(FIXTURE, live, { mode: 'sessions', buckets: ['unknown'], needsYouOnly: false })
     const needsYou = sortRows(LISTED, live).filter(e => ['needs-input', 'errored', 'unread'].includes(e.bucket)).length
     assert.equal(view.needsYou, needsYou)
-    assert.ok(view.groups[0].entries.every(e => e.bucket === 'idle'))
+    assert.ok(view.groups[0].entries.length > 0)
+    assert.ok(view.groups[0].entries.every(e => e.bucket === 'unknown'))
+    assert.equal(view.sorted.filter(e => e.bucket === 'idle').length, 0)
   })
 
   test('openOptions: in place by default, tab with Cmd or Ctrl, route for remote agents', () => {
@@ -171,7 +174,7 @@ describe('status filter menu', () => {
   test('shows a color dot for each status, in status order', () => {
     const { pane, dispose } = setup()
     const dots = walk(pane.render()).filter(item => item.startsWith('dot:'))
-    assert.deepEqual(dots, ['dot:needs-input', 'dot:errored', 'dot:unread', 'dot:working', 'dot:draft', 'dot:idle'])
+    assert.deepEqual(dots, ['dot:needs-input', 'dot:errored', 'dot:unread', 'dot:working', 'dot:unknown', 'dot:draft', 'dot:idle'])
     dispose()
   })
 })

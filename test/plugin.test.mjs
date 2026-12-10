@@ -123,7 +123,11 @@ test('the next-chat command opens the most urgent chat, or says nothing needs yo
   Object.assign(host, {
     agents: async () => ({ agents: [{ connectionId: 'local', connectionKind: 'local', profile: 'atlas' }] }),
     listPersistedSessions: async () => ({ sessions: rows }),
-    requestProfile: async (_profile, method) => (method === 'session.active_list' ? { sessions: [{ id: 'rt-w', session_key: 'waiting', status: 'waiting' }] } : {}),
+    // Live status comes from the open gateway (host.request); requestProfile must never be used.
+    request: async method => (method === 'session.active_list' ? { sessions: [{ id: 'rt-w', session_key: 'waiting', status: 'waiting' }] } : {}),
+    requestProfile: async () => {
+      throw new Error('requestProfile may wake a stopped backend')
+    },
     state: { ...host.state, profile: { get: () => 'atlas' } },
     openSession: async (id, options) => opened.push([id, options]),
     notify: note => notes.push(note)
@@ -138,8 +142,9 @@ test('the next-chat command opens the most urgent chat, or says nothing needs yo
     await new Promise(resolve => setTimeout(resolve, 20))
     assert.deepEqual(opened, [['waiting', { intent: 'in-place', profile: 'atlas' }]])
 
+    // The cache now holds the first answer. The command must refetch, not reuse it (Evaluator S1).
     rows = [{ id: 'idle', message_count: 3, last_active: 50, source: 'desktop' }]
-    host.requestProfile = async () => ({ sessions: [] })
+    host.request = async method => (method === 'session.active_list' ? { sessions: [] } : {})
     run()
     await new Promise(resolve => setTimeout(resolve, 20))
     assert.equal(opened.length, 1)
@@ -154,22 +159,44 @@ test('the next-chat command opens the most urgent chat, or says nothing needs yo
 test('unseen chats persist, come from live edges and finished turns, and clear on focus', async () => {
   const { host } = await import('@hermes/plugin-sdk')
   const { ctx, calls, storage } = fakeCtx()
-  storage.set('unseen.v1', ['old', 42])
+  const k = (id, profile = 'atlas') => `local\n${profile}\n${id}`
+  // v2 keys are owner-scoped; bare ids (v1 shape) and non-strings are dropped.
+  storage.set('unseen.v2', [k('old'), 'bare-id', 42])
   const store = plugin.register(ctx)
-  assert.deepEqual([...store.unseen.get()], ['old'])
+  assert.deepEqual([...store.unseen.get()], [k('old')])
 
-  const live = (working, map = {}) => ({ byRuntime: map, waiting: new Set(), working: new Set(working) })
-  store.observeLive(live(['a'], { 'rt-a': 'a', 'rt-b': 'b' }), 'other')
-  store.observeLive(live([], { 'rt-a': 'a', 'rt-b': 'b' }), 'other')
-  assert.deepEqual([...store.unseen.get()].sort(), ['a', 'old'])
+  const live = (working, map = {}) => ({
+    byRuntime: map,
+    waiting: new Set(),
+    working: new Set(working),
+    covered: new Set(['agent:local:atlas']),
+    failed: new Map()
+  })
+  const map = { 'rt-a': k('a'), 'rt-b': k('b') }
+  store.observeLive(live([k('a')], map), 'other')
+  store.observeLive(live([], map), 'other')
+  assert.deepEqual([...store.unseen.get()].sort(), [k('a'), k('old')])
 
   calls.onEvent[0].listener({ type: 'message.complete', session_id: 'rt-b' })
-  assert.deepEqual([...store.unseen.get()].sort(), ['a', 'b', 'old'])
-  assert.deepEqual([...storage.get('unseen.v1')].sort(), ['a', 'b', 'old'])
+  assert.deepEqual([...store.unseen.get()].sort(), [k('a'), k('b'), k('old')])
+  assert.deepEqual([...storage.get('unseen.v2')].sort(), [k('a'), k('b'), k('old')])
 
+  // Focus with an unknown owner clears a bare id only when one owner holds it.
   host.state.focusedStoredSessionId.set('a')
-  assert.deepEqual([...store.unseen.get()].sort(), ['b', 'old'])
+  assert.deepEqual([...store.unseen.get()].sort(), [k('b'), k('old')])
   host.state.focusedStoredSessionId.set(null)
+
+  store.observeLive(live([k('b', 'wren')], { 'rt-wb': k('b', 'wren') }), 'other')
+  store.observeLive({ ...live([], {}), covered: new Set(['agent:local:wren']) }, 'other')
+  assert.equal(store.unseen.get().has(k('b', 'wren')), true)
+  host.state.focusedStoredSessionId.set('b')
+  assert.equal(store.unseen.get().has(k('b')), true, 'ambiguous bare id clears nothing')
+  assert.equal(store.unseen.get().has(k('b', 'wren')), true, 'ambiguous bare id clears nothing')
+  host.state.focusedStoredSessionId.set(null)
+  // With the scoped key, only that owner's chat clears.
+  store.clearSeen(k('b', 'wren'), 'b')
+  assert.equal(store.unseen.get().has(k('b', 'wren')), false)
+  assert.equal(store.unseen.get().has(k('b')), true)
 
   for (const dispose of calls.dispose) dispose()
 })

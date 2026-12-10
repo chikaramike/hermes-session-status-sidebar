@@ -4,15 +4,44 @@ import { describe, test } from 'node:test'
 import {
   buildLive,
   collectLive,
-  liveRoutes,
-  nextUnseen,
+  focusKey,
   invalidationFor,
+  listableRows,
   nextErrored,
+  nextUnseen,
+  openGatewayOwner,
+  ownerOfKey,
   parseActiveList,
   pollInterval,
+  rowKey,
+  scopedKey,
   sortRows,
   statusBucket
 } from '../desktop/plugin.js'
+
+// Made-up owners: one local device with two agents, and a second machine that
+// also has an agent named "atlas" (same profile name on another connection).
+const owner = (connectionId, profile, backendProfile = profile) => ({
+  key: `agent:${connectionId}:${profile}`,
+  connectionId,
+  profile,
+  backendProfile
+})
+const ATLAS = owner('local', 'atlas')
+const WREN = owner('local', 'wren')
+const STUDIO_ATLAS = owner('studio', 'atlas', 'default')
+const OWNERS = Object.fromEntries([ATLAS, WREN, STUDIO_ATLAS].map(item => [item.key, item]))
+
+const row = (id, profile = 'atlas', connectionId = 'local', over = {}) => ({
+  id,
+  profile,
+  connection_id: connectionId,
+  message_count: 4,
+  last_active: 10,
+  source: 'desktop',
+  ...over
+})
+const K = (id, profile = 'atlas', connectionId = 'local') => scopedKey(connectionId, profile, id)
 
 const ACTIVE = {
   sessions: [
@@ -25,19 +54,211 @@ const ACTIVE = {
 }
 
 describe('parseActiveList', () => {
-  test('maps runtime ids to stored ids and splits waiting from working', () => {
-    const active = parseActiveList(ACTIVE)
-    assert.deepEqual(active.byRuntime, { 'rt-1': 'stored-1', 'rt-2': 'stored-2', 'rt-3': 'stored-3', 'rt-4': 'stored-4', 'rt-5': 'rt-5' })
-    assert.deepEqual([...active.waiting], ['stored-1'])
-    assert.deepEqual([...active.working].sort(), ['stored-2', 'stored-3'])
+  test('maps runtime ids to owner-scoped keys and splits waiting from working', () => {
+    const active = parseActiveList(ACTIVE, ATLAS)
+    assert.deepEqual(active.byRuntime, {
+      'rt-1': K('stored-1'),
+      'rt-2': K('stored-2'),
+      'rt-3': K('stored-3'),
+      'rt-4': K('stored-4'),
+      'rt-5': K('rt-5')
+    })
+    assert.deepEqual([...active.waiting], [K('stored-1')])
+    assert.deepEqual([...active.working].sort(), [K('stored-2'), K('stored-3')])
+    assert.deepEqual([...active.covered], ['agent:local:atlas'])
   })
 
-  test('tolerates empty or malformed results', () => {
+  test('tolerates empty or malformed results; no owner means nothing is covered', () => {
     for (const bad of [undefined, null, {}, { sessions: null }, { sessions: [null, { status: 'working' }] }]) {
-      const active = parseActiveList(bad)
-      assert.equal(active.waiting.size, 0)
-      assert.equal(active.working.size, 0)
+      const active = parseActiveList(bad, ATLAS)
+      assert.equal(active.waiting.size + active.working.size, 0)
     }
+
+    assert.equal(parseActiveList(ACTIVE).covered.size, 0)
+    assert.equal(parseActiveList(ACTIVE).working.size, 0)
+  })
+
+  test('a shared gateway item that names another profile is not attributed to this owner', () => {
+    const active = parseActiveList({ sessions: [{ id: 'rt-w', session_key: 'w', status: 'waiting', profile: 'wren' }] }, ATLAS)
+    assert.equal(active.waiting.size, 0)
+    assert.equal(active.byRuntime['rt-w'], undefined)
+  })
+})
+
+describe('openGatewayOwner (B1: only the open gateway is read)', () => {
+  test('matches the active connection and socket profile, by roster or backend profile', () => {
+    assert.equal(openGatewayOwner(OWNERS, null, 'atlas'), ATLAS)
+    assert.equal(openGatewayOwner(OWNERS, 'local', 'wren'), WREN)
+    assert.equal(openGatewayOwner(OWNERS, 'studio', 'default'), STUDIO_ATLAS)
+    assert.equal(openGatewayOwner(OWNERS, 'studio', 'atlas'), STUDIO_ATLAS)
+    assert.equal(openGatewayOwner(OWNERS, 'local', 'missing'), null)
+    assert.equal(openGatewayOwner({}, 'local', 'atlas'), null)
+  })
+})
+
+describe('collectLive (B1: never dials another backend)', () => {
+  const api = (answer, calls = []) => ({
+    calls,
+    request: async (method, params) => {
+      calls.push([method, params])
+      return answer()
+    },
+    requestProfile: async () => {
+      throw new Error('requestProfile may cold-spawn a stopped backend')
+    }
+  })
+
+  test('asks only the open gateway, through host.request', async () => {
+    const fake = api(() => ACTIVE)
+    const live = await collectLive(fake, ATLAS)
+    assert.deepEqual(fake.calls, [['session.active_list', {}]])
+    assert.deepEqual([...live.covered], ['agent:local:atlas'])
+    assert.deepEqual([...live.waiting], [K('stored-1')])
+  })
+
+  test('a recently touched chat on a stopped agent never causes a request (Evaluator B1 probe)', async () => {
+    // Stored recency is not evidence of a running backend. Nothing in the
+    // plugin turns a row into a request; only the open owner is ever asked.
+    const fake = api(() => ({ sessions: [] }))
+    await collectLive(fake, openGatewayOwner(OWNERS, 'local', 'atlas'))
+    assert.equal(fake.calls.length, 1)
+  })
+
+  test('no open owner: nothing is asked and nothing is covered', async () => {
+    const fake = api(() => ACTIVE)
+    const live = await collectLive(fake, null)
+    assert.equal(fake.calls.length, 0)
+    assert.equal(live.covered.size, 0)
+  })
+
+  test('a failed read covers nothing and is recorded, never thrown', async () => {
+    const live = await collectLive(api(() => Promise.reject(new Error('socket closed'))), ATLAS)
+    assert.equal(live.covered.size, 0)
+    assert.equal(live.failed.get('agent:local:atlas'), 'socket closed')
+  })
+})
+
+describe('per-owner coverage (B2)', () => {
+  test('zero coverage: nothing is known; chats are unknown, not idle', () => {
+    const live = buildLive(undefined, new Set(), {})
+    assert.equal(live.known, false)
+    assert.equal(statusBucket(row('a'), live), 'unknown')
+  })
+
+  test('partial coverage: the read owner is idle, the unread owner is unknown', () => {
+    const live = buildLive(parseActiveList({ sessions: [] }, ATLAS), new Set(), {})
+    assert.equal(statusBucket(row('a', 'atlas'), live), 'idle')
+    assert.equal(statusBucket(row('w', 'wren'), live), 'unknown')
+    assert.equal(statusBucket(row('s', 'atlas', 'studio'), live), 'unknown')
+  })
+
+  test('a failed read: the owner is unknown, not idle (Evaluator B2 probe)', async () => {
+    const failing = await collectLive({ request: async () => Promise.reject(new Error('offline')) }, WREN)
+    const live = buildLive(failing, new Set(), {})
+    assert.equal(statusBucket(row('chat-wren', 'wren', 'local', { is_active: true }), live), 'unknown')
+  })
+
+  test('a waiting chat on another agent is unknown, not idle, however old its timestamp', () => {
+    const live = buildLive(parseActiveList({ sessions: [] }, ATLAS), new Set(), {})
+    assert.equal(statusBucket(row('old-wait', 'wren', 'local', { is_active: false, last_active: 1 }), live), 'unknown')
+  })
+
+  test('the stored is_active flag alone is never Working', () => {
+    const live = buildLive(parseActiveList({ sessions: [] }, ATLAS), new Set(), {})
+    assert.equal(statusBucket(row('recent', 'atlas', 'local', { is_active: true }), live), 'idle')
+  })
+
+  test('unknown ranks below Working and above Draft and Idle', () => {
+    const live = buildLive(parseActiveList({ sessions: [{ id: 'rt', session_key: 'busy', status: 'working' }] }, ATLAS), new Set(), {})
+    const sorted = sortRows([row('idle-a'), row('w', 'wren'), row('busy'), row('draft', 'atlas', 'local', { message_count: 0 })], live)
+    assert.deepEqual(sorted.map(entry => entry.bucket), ['working', 'unknown', 'draft', 'idle'])
+  })
+})
+
+describe('nextUnseen (B2: only a read owner can finish a chat)', () => {
+  const active = (owner_, working = [], waiting = []) => ({
+    byRuntime: {},
+    working: new Set(working),
+    waiting: new Set(waiting),
+    covered: new Set(owner_ ? [owner_.key] : []),
+    failed: new Map()
+  })
+
+  test('a chat that stopped working on a read owner while you were elsewhere becomes unseen', () => {
+    const next = nextUnseen(new Set(), active(ATLAS, [K('a'), K('b')]), active(ATLAS, [K('b')]), 'other')
+    assert.deepEqual([...next], [K('a')])
+  })
+
+  test('a failed poll never creates Unread (Evaluator B2 probe)', async () => {
+    const previous = parseActiveList({ sessions: [{ id: 'rt-wren', session_key: 'chat-wren', status: 'working' }] }, WREN)
+    const failed = await collectLive({ request: async () => Promise.reject(new Error('offline')) }, WREN)
+    assert.equal(nextUnseen(new Set(), previous, failed, null).size, 0)
+  })
+
+  test('switching the open gateway to another agent never finishes the old one', () => {
+    const previous = active(WREN, [K('w', 'wren')])
+    assert.equal(nextUnseen(new Set(), previous, active(ATLAS), null).size, 0)
+    assert.equal(nextUnseen(new Set(), previous, active(null), null).size, 0)
+  })
+
+  test('the focused chat, a waiting chat, or no previous poll: nothing new', () => {
+    assert.equal(nextUnseen(new Set(), active(ATLAS, [K('a')]), active(ATLAS), K('a')).size, 0)
+    assert.equal(nextUnseen(new Set(), undefined, active(ATLAS), null).size, 0)
+    assert.equal(nextUnseen(new Set(), active(ATLAS, [], [K('a')]), active(ATLAS), 'other').size, 0)
+  })
+
+  test('working again clears it; unchanged returns the same set', () => {
+    const unseen = new Set([K('a')])
+    assert.deepEqual([...nextUnseen(unseen, active(ATLAS), active(ATLAS, [K('a')]), 'b')], [])
+    assert.equal(nextUnseen(unseen, active(ATLAS), active(ATLAS), 'other'), unseen)
+  })
+
+  test('ownerOfKey recovers the agent of a scoped key', () => {
+    assert.equal(ownerOfKey(K('x', 'wren')), 'agent:local:wren')
+    assert.equal(ownerOfKey(K('x', 'atlas', 'studio')), 'agent:studio:atlas')
+  })
+})
+
+describe('owner-scoped identity (B3)', () => {
+  test('the same stored id on two connections lists both (Evaluator B3 probe)', () => {
+    const rows = [row('same-id', 'atlas', 'local'), row('same-id', 'atlas', 'studio')]
+    assert.equal(listableRows(rows).length, 2)
+  })
+
+  test('the same stored id on two profiles of one device lists both; a true duplicate is dropped', () => {
+    const copied = [row('copied', 'atlas'), row('copied', 'wren'), row('copied', 'atlas')]
+    assert.deepEqual(listableRows(copied).map(rowKey), [K('copied', 'atlas'), K('copied', 'wren')])
+  })
+
+  test('working on one owner does not mark a same-id chat of another owner (Evaluator B3 probe)', () => {
+    const live = buildLive(parseActiveList({ sessions: [{ id: 'rt-a', session_key: 'same-id', status: 'working' }] }, ATLAS), new Set(), {})
+    assert.equal(statusBucket(row('same-id', 'atlas'), live), 'working')
+    assert.equal(statusBucket(row('same-id', 'wren'), live), 'unknown')
+    assert.equal(statusBucket(row('same-id', 'atlas', 'studio'), live), 'unknown')
+  })
+
+  test('needs input, errors and unseen stay with their owner', () => {
+    const active = parseActiveList({ sessions: [{ id: 'rt-w', session_key: 'same-id', status: 'waiting' }] }, ATLAS)
+    const live = buildLive(active, new Set(['rt-w']), {}, new Set([K('other', 'wren')]))
+    assert.equal(statusBucket(row('same-id', 'atlas'), live), 'needs-input')
+    assert.equal(statusBucket(row('same-id', 'wren'), live), 'unknown')
+    assert.equal(live.errored.has(K('same-id')), true)
+    assert.equal(statusBucket(row('other', 'wren'), live), 'unread')
+    assert.equal(statusBucket(row('other', 'atlas'), live), 'idle')
+  })
+
+  test('runtime ids the open gateway did not map are dropped, never guessed', () => {
+    const live = buildLive(parseActiveList(ACTIVE, ATLAS), new Set(['rt-4', 'unknown-rt']), { 'rt-4': true, 'other-rt': true })
+    assert.deepEqual([...live.errored], [K('stored-4')])
+    assert.equal(live.busy.has(K('stored-4')), true)
+    assert.equal([...live.busy].some(key => key.endsWith('other-rt')), false)
+  })
+
+  test('focusKey scopes the focused chat by its connection-qualified owner', () => {
+    assert.equal(focusKey(OWNERS, { connectionId: 'local', profile: 'wren' }, 'x'), K('x', 'wren'))
+    assert.equal(focusKey(OWNERS, { connectionId: 'studio', profile: 'default' }, 'x'), K('x', 'atlas', 'studio'))
+    assert.equal(focusKey(OWNERS, null, 'x'), null)
+    assert.equal(focusKey(OWNERS, { connectionId: 'local', profile: 'atlas' }, null), null)
   })
 })
 
@@ -61,35 +282,24 @@ describe('nextErrored', () => {
   })
 })
 
-describe('buildLive', () => {
-  test('combines the active list, error events and the busy map into stored-id sets', () => {
-    const live = buildLive(parseActiveList(ACTIVE), new Set(['rt-4', 'unknown-rt']), { 'rt-4': true, 'rt-5': false, 'rt-x': true })
-    assert.deepEqual([...live.needsInput], ['stored-1'])
-    assert.deepEqual([...live.errored].sort(), ['stored-4', 'unknown-rt'])
-    assert.deepEqual([...live.busy].sort(), ['rt-x', 'stored-2', 'stored-3', 'stored-4'])
+describe('unread versus busy', () => {
+  test('plugin-tracked unseen shows Unread above Working only after busy clears', () => {
+    const active = parseActiveList({ sessions: [{ id: 'rt-x', session_key: 'x', status: 'idle' }] }, ATLAS)
+    const busy = buildLive(active, new Set(), { 'rt-x': true }, new Set([K('x')]))
+    assert.equal(statusBucket(row('x'), busy), 'working')
+    const settled = buildLive(active, new Set(), { 'rt-x': false }, new Set([K('x')]))
+    assert.equal(statusBucket(row('x'), settled), 'unread')
   })
 
-  test('feeds statusBucket and the sort', () => {
-    const live = buildLive(parseActiveList(ACTIVE), new Set(), {})
-    const rows = [
-      { id: 'stored-2', message_count: 3, last_active: 9 },
-      { id: 'stored-1', message_count: 3, last_active: 1 },
-      { id: 'stored-4', message_count: 3, last_active: 5 }
-    ]
-    assert.equal(statusBucket(rows[1], live), 'needs-input')
-    assert.deepEqual(sortRows(rows, live).map(e => e.row.id), ['stored-1', 'stored-2', 'stored-4'])
-  })
-
-  test('works before the first poll', () => {
-    const live = buildLive(undefined, undefined, undefined)
-    assert.equal(live.needsInput.size + live.errored.size + live.busy.size, 0)
+  test('the stored unread flag is a stored fact and holds without coverage', () => {
+    assert.equal(statusBucket(row('x', 'wren', 'local', { unread: true }), buildLive(undefined, new Set(), {})), 'unread')
   })
 })
 
 describe('pollInterval', () => {
   test('5 s while anything is working or waiting, else 15 s', () => {
-    assert.equal(pollInterval(parseActiveList(ACTIVE)), 5000)
-    assert.equal(pollInterval(parseActiveList({ sessions: [{ id: 'a', status: 'idle' }] })), 15000)
+    assert.equal(pollInterval(parseActiveList(ACTIVE, ATLAS)), 5000)
+    assert.equal(pollInterval(parseActiveList({ sessions: [{ id: 'a', status: 'idle' }] }, ATLAS)), 15000)
     assert.equal(pollInterval(undefined), 15000)
   })
 })
@@ -105,133 +315,8 @@ describe('invalidationFor', () => {
     assert.deepEqual(invalidationFor('sessions.changed'), { live: false, sessions: true })
     assert.deepEqual(invalidationFor('message.delta'), { live: false, sessions: false })
     assert.deepEqual(invalidationFor(undefined), { live: false, sessions: false })
-  })
-})
-
-describe('liveRoutes and collectLive', () => {
-  const LOCAL_ROUTE = name => ({ connectionId: 'local', mode: 'local', profile: name, targetProfile: name })
-  const owners = {
-    'agent:local:builder': { key: 'agent:local:builder', connectionId: 'local', profile: 'builder', liveRoute: LOCAL_ROUTE('builder') },
-    'agent:local:study-buddy': { key: 'agent:local:study-buddy', connectionId: 'local', profile: 'study-buddy', liveRoute: LOCAL_ROUTE('study-buddy') },
-    'agent:local:atlas': { key: 'agent:local:atlas', connectionId: 'local', profile: 'atlas', liveRoute: LOCAL_ROUTE('atlas') },
-    'agent:studio:wren': { key: 'agent:studio:wren', connectionId: 'studio', profile: 'wren', liveRoute: { connectionId: 'studio', mode: 'remote', profile: 'wren', targetProfile: 'wren' } }
-  }
-
-  test('routes for local agents with a recently active chat, plus the focused agent; never remote ones', () => {
-    const rows = [
-      { id: 'a', profile: 'study-buddy', connection_id: 'local', is_active: true },
-      { id: 'b', profile: 'atlas', connection_id: 'local', is_active: false },
-      { id: 'c', profile: 'wren', connection_id: 'studio', is_active: true },
-      { id: 'd', profile: 'study-buddy', connection_id: 'local', is_active: true }
-    ]
-    assert.deepEqual(liveRoutes(rows, owners, 'builder').map(r => r.profile), ['builder', 'study-buddy'])
-    assert.deepEqual(liveRoutes([], owners, null), [])
-    assert.deepEqual(liveRoutes(rows, {}, 'builder'), [])
-  })
-
-  // The real SDK refuses a bare profile name once a second connection exists
-  // (sdk/profile-request.ts): only route descriptors are accepted.
-  const strictApi = (answer, asked = []) => ({
-    asked,
-    requestProfile: async (route, method) => {
-      if (typeof route === 'string') {
-        throw new Error(`Profile "${route}" requires a route descriptor from host.profileRoutes()`)
-      }
-      asked.push([route.profile, method])
-      return answer(route.profile)
-    }
-  })
-
-  test('asks each route with a descriptor and merges the lists, skipping failures', async () => {
-    const api = strictApi(profile => {
-      if (profile === 'atlas') throw new Error('down')
-      return { sessions: [{ id: `rt-${profile}`, session_key: `stored-${profile}`, status: profile === 'study-buddy' ? 'waiting' : 'working' }] }
-    })
-    const routes = ['builder', 'study-buddy', 'atlas'].map(name => owners[`agent:local:${name}`].liveRoute)
-    const active = await collectLive(api, routes)
-    assert.deepEqual(api.asked.map(a => a[1]), ['session.active_list', 'session.active_list', 'session.active_list'])
-    assert.deepEqual([...active.waiting], ['stored-study-buddy'])
-    assert.deepEqual([...active.working], ['stored-builder'])
-    assert.equal(active.byRuntime['rt-study-buddy'], 'stored-study-buddy')
-  })
-
-  test('falls back to the active gateway when requestProfile is missing', async () => {
-    const api = { request: async () => ({ sessions: [{ id: 'x', status: 'waiting' }] }) }
-    assert.deepEqual([...(await collectLive(api, [LOCAL_ROUTE('atlas')])).waiting], ['x'])
-  })
-
-  test('throws only when every route fails, with each error, so the panel can say why', async () => {
-    const api = { requestProfile: async route => { throw new Error(`down ${route.profile}`) } }
-    await assert.rejects(collectLive(api, [LOCAL_ROUTE('a'), LOCAL_ROUTE('b')]), /a: down a \| b: down b/)
-    assert.equal((await collectLive(api, [])).waiting.size, 0)
-  })
-})
-
-describe('question and tool events refresh live status', () => {
-  test('tool.start, tool.complete and request.cancel refresh the live list', () => {
     for (const type of ['tool.start', 'tool.complete', 'request.cancel', 'session.info']) {
       assert.deepEqual(invalidationFor(type), { live: true, sessions: false }, type)
     }
-  })
-})
-
-describe('stored activity flag vs live status', () => {
-  const row = { id: 'done', message_count: 4, is_active: true, last_active: 9 }
-
-  test('with live status known, a recently finished chat is not Working', () => {
-    const live = buildLive(parseActiveList({ sessions: [] }), new Set(), {})
-    assert.equal(live.known, true)
-    assert.equal(statusBucket(row, live), 'idle')
-  })
-
-  test('without live status, the stored flag is the fallback', () => {
-    assert.equal(statusBucket(row, buildLive(undefined, new Set(), {})), 'working')
-  })
-})
-
-describe('nextUnseen (plugin-tracked finished, unseen)', () => {
-  const active = (working = [], waiting = []) => parseActiveList({
-    sessions: [...working.map(id => ({ id: `rt-${id}`, session_key: id, status: 'working' })), ...waiting.map(id => ({ id: `rt-${id}`, session_key: id, status: 'waiting' }))]
-  })
-
-  test('a chat that stops working while you are elsewhere becomes unseen', () => {
-    const next = nextUnseen(new Set(), active(['a', 'b']), active(['b']), 'other')
-    assert.deepEqual([...next], ['a'])
-  })
-
-  test('not when it is the chat you are in, and not on the first poll', () => {
-    assert.equal(nextUnseen(new Set(), active(['a']), active([]), 'a').size, 0)
-    assert.equal(nextUnseen(new Set(), undefined, active([]), null).size, 0)
-  })
-
-  test('a waiting chat that resumes is not unseen (you answered it)', () => {
-    assert.equal(nextUnseen(new Set(), active([], ['a']), active([]), 'other').size, 0)
-  })
-
-  test('working again or focused clears it; unchanged returns the same set', () => {
-    const unseen = new Set(['a', 'b'])
-    assert.deepEqual([...nextUnseen(unseen, active([]), active(['a']), 'b')], [])
-    assert.equal(nextUnseen(unseen, active([]), active([]), 'other'), unseen)
-  })
-
-  test('statusBucket reads unseen as Unread, above Working', () => {
-    const live = buildLive(active([]), new Set(), {}, new Set(['x']))
-    assert.equal(statusBucket({ id: 'x', message_count: 3 }, live), 'unread')
-    assert.equal(statusBucket({ id: 'y', message_count: 3 }, live), 'idle')
-  })
-})
-
-describe('unseen waits for core busy flag', () => {
-  test('a finished-but-still-busy chat stays Working until busy clears', () => {
-    const active = parseActiveList({ sessions: [{ id: 'rt-x', session_key: 'x', status: 'idle' }] })
-    const busy = buildLive(active, new Set(), { 'rt-x': true }, new Set(['x']))
-    assert.equal(statusBucket({ id: 'x', message_count: 3 }, busy), 'working')
-    const settled = buildLive(active, new Set(), { 'rt-x': false }, new Set(['x']))
-    assert.equal(statusBucket({ id: 'x', message_count: 3 }, settled), 'unread')
-  })
-
-  test('the stored server unread flag is not gated', () => {
-    const active = parseActiveList({ sessions: [{ id: 'rt-x', session_key: 'x', status: 'working' }] })
-    assert.equal(statusBucket({ id: 'x', unread: true, message_count: 3 }, buildLive(active, new Set(), {}, new Set())), 'unread')
   })
 })

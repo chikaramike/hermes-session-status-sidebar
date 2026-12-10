@@ -45,9 +45,29 @@ export const host = {
   }
 }
 
+// A small real cache with React Query's contract for the methods the plugin
+// uses: ensureQueryData returns a cached value without fetching (the shipped
+// behavior), fetchQuery with staleTime 0 always fetches and stores.
+const cache = new Map()
+const cacheKey = queryKey => JSON.stringify(queryKey)
+
 export const queryClient = {
-  ensureQueryData: async ({ queryFn }) => queryFn(),
-  getQueryData: () => undefined,
+  fetchQuery: async ({ queryKey, queryFn, staleTime }) => {
+    const key = cacheKey(queryKey)
+
+    if (staleTime !== 0 && cache.has(key)) {
+      return cache.get(key)
+    }
+
+    const value = await queryFn()
+    cache.set(key, value)
+
+    return value
+  },
+  ensureQueryData: async options => (cache.has(cacheKey(options.queryKey)) ? cache.get(cacheKey(options.queryKey)) : queryClient.fetchQuery(options)),
+  getQueryData: queryKey => cache.get(cacheKey(queryKey)),
+  setQueryData: (queryKey, value) => cache.set(cacheKey(queryKey), value),
+  clear: () => cache.clear(),
   invalidateQueries: async () => undefined
 }
 

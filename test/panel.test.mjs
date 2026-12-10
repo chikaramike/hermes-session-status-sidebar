@@ -58,7 +58,8 @@ describe('groupLabel', () => {
 })
 
 describe('nextNeedsYou', () => {
-  const entry = (id, bucket) => ({ row: { id }, bucket })
+  const entry = (id, bucket) => ({ row: { id, profile: 'atlas', connection_id: 'local' }, bucket })
+  const key = id => `local\natlas\n${id}`
   const sorted = [entry('a', 'needs-input'), entry('b', 'errored'), entry('c', 'unread'), entry('d', 'working')]
 
   test('picks the most urgent chat that needs you', () => {
@@ -66,12 +67,14 @@ describe('nextNeedsYou', () => {
   })
 
   test('from a chat that needs you, moves to the next one and wraps', () => {
-    assert.equal(nextNeedsYou(sorted, 'a').row.id, 'b')
-    assert.equal(nextNeedsYou(sorted, 'c').row.id, 'a')
+    assert.equal(nextNeedsYou(sorted, key('a')).row.id, 'b')
+    assert.equal(nextNeedsYou(sorted, key('c')).row.id, 'a')
+    // A same-id chat of another owner is not the current chat.
+    assert.equal(nextNeedsYou(sorted, `local\nwren\na`).row.id, 'a')
   })
 
   test('the only one that needs you is open: stay on it; none: null', () => {
-    assert.equal(nextNeedsYou([entry('a', 'unread'), entry('d', 'working')], 'a').row.id, 'a')
+    assert.equal(nextNeedsYou([entry('a', 'unread'), entry('d', 'working')], key('a')).row.id, 'a')
     assert.equal(nextNeedsYou([entry('d', 'working')], null), null)
     assert.equal(nextNeedsYou([], 'x'), null)
   })

@@ -12,6 +12,7 @@ import {
   listableRows,
   NEEDS_YOU,
   RANK,
+  scopedKey,
   STATUS_ORDER,
   sortRows,
   statusBucket
@@ -19,11 +20,20 @@ import {
 
 const FIXTURE = JSON.parse(readFileSync(new URL('./fixtures/sessions.json', import.meta.url), 'utf8'))
 
+// Test owners. Live sets hold owner-scoped keys; ids in these fixtures are
+// unique, so a bare test id is expanded to every test owner. Cross-owner
+// isolation has its own tests in live.test.mjs.
+const OWNERS = [
+  ...[['local', 'atlas'], ['local', 'juniper'], ['local', 'wren'], ['laptop', 'wren'], ['local', 'heron'], ['local', 'lark']],
+  ...FIXTURE.map(r => [r.connection_id || 'local', r.profile])
+]
+const scoped = ids => new Set([...ids].flatMap(id => OWNERS.map(([c, p]) => scopedKey(c, p, id))))
 const live = (over = {}) => ({
-  needsInput: new Set(),
-  errored: new Set(),
-  busy: new Set(),
-  ...over
+  covered: new Set(OWNERS.map(([c, p]) => `agent:${c}:${p}`)),
+  needsInput: scoped(over.needsInput ?? []),
+  errored: scoped(over.errored ?? []),
+  busy: scoped(over.busy ?? []),
+  unseen: scoped(over.unseen ?? [])
 })
 
 const row = (over = {}) => ({
@@ -39,7 +49,7 @@ const row = (over = {}) => ({
 
 describe('statusBucket and RANK', () => {
   test('RANK follows the issue order, Unread above Working', () => {
-    assert.deepEqual(STATUS_ORDER, ['needs-input', 'errored', 'unread', 'working', 'draft', 'idle'])
+    assert.deepEqual(STATUS_ORDER, ['needs-input', 'errored', 'unread', 'working', 'unknown', 'draft', 'idle'])
     assert.deepEqual(
       Object.keys(RANK).sort((a, b) => RANK[a] - RANK[b]),
       STATUS_ORDER
@@ -65,7 +75,8 @@ describe('statusBucket and RANK', () => {
 
   test('working from the live busy set or the row flag', () => {
     assert.equal(statusBucket(row(), live({ busy: new Set(['s1']) })), 'working')
-    assert.equal(statusBucket(row({ is_active: true }), live()), 'working')
+    // The stored is_active flag is recency, not live evidence: alone it is not Working.
+    assert.equal(statusBucket(row({ is_active: true }), live()), 'idle')
   })
 
   test('draft when there are no messages, otherwise idle', () => {
@@ -74,9 +85,13 @@ describe('statusBucket and RANK', () => {
     assert.equal(statusBucket(row(), live()), 'idle')
   })
 
-  test('missing live sets are treated as empty', () => {
-    assert.equal(statusBucket(row(), {}), 'idle')
-    assert.equal(statusBucket(row(), undefined), 'idle')
+  test('no live coverage for the owner means unknown, never idle', () => {
+    assert.equal(statusBucket(row(), {}), 'unknown')
+    assert.equal(statusBucket(row(), undefined), 'unknown')
+    assert.equal(statusBucket(row({ is_active: true }), undefined), 'unknown')
+    // Stored facts still apply without coverage.
+    assert.equal(statusBucket(row({ unread: true }), undefined), 'unread')
+    assert.equal(statusBucket(row({ message_count: 0 }), undefined), 'draft')
   })
 })
 
@@ -88,7 +103,7 @@ describe('sortRows', () => {
       row({ id: 'working-x', project_id: 'x', is_active: true, last_active: 9000 }),
       row({ id: 'asks-y', project_id: 'y', last_active: 10 })
     ]
-    const sorted = sortRows(rows, live({ needsInput: new Set(['asks-y']) }))
+    const sorted = sortRows(rows, live({ needsInput: new Set(['asks-y']), busy: new Set(['working-x']) }))
     assert.deepEqual(ids(sorted), ['asks-y', 'working-x'])
     assert.deepEqual(sorted.map(entry => entry.bucket), ['needs-input', 'working'])
     assert.deepEqual(sorted.map(entry => entry.rank), [RANK['needs-input'], RANK.working])
@@ -128,7 +143,8 @@ describe('groupRows', () => {
       ...[1, 2, 3, 4, 5].map(n => row({ id: `busy-${n}`, profile: 'juniper', is_active: true, last_active: 9000 + n })),
       row({ id: 'asks', profile: 'atlas', last_active: 1 })
     ]
-    const groups = groupRows(sortRows(rows, live({ needsInput: new Set(['asks']) })), 'agents')
+    const busy = new Set([1, 2, 3, 4, 5].map(n => `busy-${n}`))
+    const groups = groupRows(sortRows(rows, live({ needsInput: new Set(['asks']), busy })), 'agents')
     assert.deepEqual(groups.map(group => group.key), ['agent:local:atlas', 'agent:local:juniper'])
     assert.equal(groups[0].rank, RANK['needs-input'])
     assert.deepEqual(groups[1].counts, { working: 5 })
@@ -226,7 +242,11 @@ describe('listableRows', () => {
 })
 
 describe('filterRows', () => {
-  const state = live({ needsInput: new Set(['fixture-01']), errored: new Set(['fixture-02']) })
+  const state = live({
+    needsInput: new Set(['fixture-01']),
+    errored: new Set(['fixture-02']),
+    busy: new Set(FIXTURE.filter(r => r.is_active).map(r => r.id))
+  })
   const sorted = sortRows(FIXTURE, state)
 
   test('Needs you means needs input, errored and unread', () => {

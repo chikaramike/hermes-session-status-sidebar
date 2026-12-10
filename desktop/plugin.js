@@ -1,5 +1,5 @@
 /**
- * Session Status Sidebar: a Hermes Desktop panel that lists every chat sorted
+ * Session Status Sidebar: a Hermes Desktop panel that lists chats sorted
  * by status (needs input, errored, unread, working) across agents and projects.
  *
  * A right-sidebar pane. Read-only: it lists and opens chats, and never answers
@@ -44,7 +44,7 @@ const ID = 'session-status-sidebar'
 
 /** Status buckets, most urgent first. Unread ranks above Working on purpose
  *  (the issue's order), which differs from core's order. */
-export const STATUS_ORDER = Object.freeze(['needs-input', 'errored', 'unread', 'working', 'draft', 'idle'])
+export const STATUS_ORDER = Object.freeze(['needs-input', 'errored', 'unread', 'working', 'unknown', 'draft', 'idle'])
 
 export const RANK = Object.freeze(Object.fromEntries(STATUS_ORDER.map((bucket, index) => [bucket, index])))
 
@@ -52,30 +52,32 @@ const has = (set, id) => Boolean(set && typeof set.has === 'function' && set.has
 
 /**
  * The status bucket for one stored session row.
- * @param {object} row  A row from `host.listPersistedSessions`.
- * @param {{ needsInput?: Set<string>, errored?: Set<string>, busy?: Set<string> }} [live]
- *   Session ids seen live in this window.
+ * @param {object} row  A collected row (carries `connection_id` and `profile`).
+ * @param {{ covered?: Set<string>, needsInput?: Set<string>, errored?: Set<string>, busy?: Set<string>, unseen?: Set<string> }} [live]
+ *   Live sets keyed by `rowKey`; `covered` holds the agents (`agentKey`) whose
+ *   live status was read. A chat of an agent that was not read is 'unknown',
+ *   never Idle: a failed, skipped or unpolled owner is not evidence of idle.
  */
 export function statusBucket(row, live) {
   const state = live || {}
+  const key = rowKey(row)
 
-  if (has(state.needsInput, row.id)) {
+  if (has(state.needsInput, key)) {
     return 'needs-input'
   }
 
-  if (has(state.errored, row.id)) {
+  if (has(state.errored, key)) {
     return 'errored'
   }
 
-  // Unread: the stored server flag, or a turn the plugin saw finish while you were elsewhere.
-  // Plugin-tracked unseen waits until core's busy flag clears, so the label
-  // turns Unread together with core's green dot, not at message.complete.
-  if (row.unread || (has(state.unseen, row.id) && !has(state.busy, row.id))) {
+  // Unread: the stored server flag, or a turn the plugin saw finish (on a read
+  // owner) while you were elsewhere. Plugin-tracked unseen waits until busy
+  // clears, so the label turns Unread together with core's green dot.
+  if (row.unread || (has(state.unseen, key) && !has(state.busy, key))) {
     return 'unread'
   }
 
-  // is_active is a stored "touched in the last 5 minutes" flag; trust it only when live status is unknown.
-  if (has(state.busy, row.id) || (!state.known && row.is_active)) {
+  if (has(state.busy, key)) {
     return 'working'
   }
 
@@ -83,7 +85,9 @@ export function statusBucket(row, live) {
     return 'draft'
   }
 
-  return 'idle'
+  // The stored is_active flag ("touched in the last 5 minutes") is not live
+  // evidence, so it no longer stands in for Working.
+  return has(state.covered, ownerKeyOfRow(row)) ? 'idle' : 'unknown'
 }
 
 /** Latest activity in Unix seconds (`last_active`, else `started_at`, else 0). */
@@ -95,7 +99,7 @@ export function activityTime(row) {
 
 /** Most urgent first; equal rank by latest activity, then id for a stable order. */
 export function compareEntries(a, b) {
-  return a.rank - b.rank || activityTime(b.row) - activityTime(a.row) || String(a.row.id).localeCompare(String(b.row.id))
+  return a.rank - b.rank || activityTime(b.row) - activityTime(a.row) || rowKey(a.row).localeCompare(rowKey(b.row))
 }
 
 /**
@@ -212,19 +216,22 @@ export const isMainChat = row => row.title === MAIN_CHAT_TITLE
 
 /**
  * Rows worth listing: conversations only, not archived, not hidden (except
- * agents' main chats), not empty drafts, first copy of each id. Keeps the
- * input order.
+ * agents' main chats), not empty drafts, first copy of each owner-scoped id
+ * (connection + profile + id: a copied or imported history can share an id
+ * with another owner's chat). Keeps the input order.
  */
 export function listableRows(rows) {
   const seen = new Set()
 
   return rows.filter(row => {
+    const key = rowKey(row)
+
     // message_count 0 = an empty draft; core's Chats list hides those too.
-    if (NON_CHAT_SOURCES.has(normalizeSource(row.source)) || row.archived || (row.hidden && !isMainChat(row)) || row.message_count === 0 || seen.has(row.id)) {
+    if (NON_CHAT_SOURCES.has(normalizeSource(row.source)) || row.archived || (row.hidden && !isMainChat(row)) || row.message_count === 0 || seen.has(key)) {
       return false
     }
 
-    seen.add(row.id)
+    seen.add(key)
 
     return true
   })
@@ -253,6 +260,19 @@ export function filterRows(entries, buckets, needsYouOnly) {
 export const SESSION_LIMIT = 500
 
 const errorText = error => (error && typeof error === 'object' && 'message' in error ? String(error.message) : String(error))
+
+/**
+ * Store read problems an otherwise successful list page reports: `errors`
+ * (a profile store that could not be read) and `storage` (stores flagged
+ * corrupt). Non-empty means the page may be missing chats.
+ */
+export function pageProblems(page) {
+  const errors = Array.isArray(page?.errors) ? page.errors.filter(Boolean) : []
+  const storage = page?.storage
+  const corrupt = Array.isArray(storage) ? storage.length > 0 : Boolean(storage && typeof storage === 'object' && Object.keys(storage).length > 0)
+
+  return errors.length > 0 || corrupt
+}
 
 /** Why an agent could not be listed: a sleeping cloud machine, or anything else. */
 export function unavailableReason(error) {
@@ -327,7 +347,14 @@ export async function collectSessions(api, now = Date.now() / 1000) {
       try {
         const page = await api.listPersistedSessions(route, { profile: backendProfile, limit: SESSION_LIMIT })
 
-        return { agent, route, backendProfile, sessions: Array.isArray(page?.sessions) ? page.sessions : [] }
+        return {
+          agent,
+          route,
+          backendProfile,
+          sessions: Array.isArray(page?.sessions) ? page.sessions : [],
+          // A successful response can still carry store read errors: the list is then incomplete.
+          reason: pageProblems(page) ? 'degraded' : undefined
+        }
       } catch (error) {
         return { agent, route, backendProfile, sessions: [], reason: unavailableReason(error) }
       }
@@ -356,18 +383,21 @@ export async function collectSessions(api, now = Date.now() / 1000) {
 
     if (reason) {
       const local = agent.connectionKind === 'local'
-      const reportKey = local ? key : connectionId
+      const reportKey = `${reason}:${local || reason === 'degraded' ? key : connectionId}`
 
       if (!reported.has(reportKey)) {
         reported.add(reportKey)
         unavailable.push({
           connectionId,
-          label: local ? `${agent.connectionLabel || connectionId} / ${agent.profile}` : agent.connectionLabel || connectionId,
+          label: local || reason === 'degraded' ? `${agent.connectionLabel || connectionId} / ${agent.profile}` : agent.connectionLabel || connectionId,
           reason
         })
       }
 
-      continue
+      // A degraded page still lists the chats it could read.
+      if (reason !== 'degraded') {
+        continue
+      }
     }
 
     for (const row of sessions) {
@@ -401,7 +431,7 @@ async function collectMainChats(api, owners, rows, now) {
     return []
   }
 
-  const seen = new Set(rows.map(row => row.id))
+  const seen = new Set(rows.map(rowKey))
   const out = []
 
   for (const profile of Array.isArray(result?.profiles) ? result.profiles : []) {
@@ -409,7 +439,7 @@ async function collectMainChats(api, owners, rows, now) {
     const owner = Object.values(owners).find(item => item.connectionId === 'local' && item.backendProfile === profile?.name)
     const id = main && (main.resolved_id || main.id)
 
-    if (!owner || !id || seen.has(id)) {
+    if (!owner || !id || seen.has(scopedKey('local', owner.profile, id))) {
       continue
     }
 
@@ -464,77 +494,100 @@ export async function collectProjects(api, profiles) {
 }
 
 // ---------------------------------------------------------------------------
-// Live state: runtime ids (events, busy map) -> stored ids (rows).
+// Live state. Every status key is owner-scoped: connection + profile + stored
+// id (`rowKey`), so the same durable id on two owners never shares a status.
 // ---------------------------------------------------------------------------
 
+/** Owner-scoped identity of one stored chat. Profile names cannot hold a newline. */
+export const scopedKey = (connectionId, profile, id) => `${connectionId || 'local'}\n${profile}\n${id}`
+
+/** `scopedKey` for a collected row (rows carry `connection_id` and `profile`). */
+export const rowKey = row => scopedKey(row.connection_id, row.profile, row.id)
+
+/** The agent (`agentKey`) a scoped key belongs to. */
+export function ownerOfKey(key) {
+  const [connectionId, profile] = String(key).split('\n')
+
+  return agentKey(connectionId, profile)
+}
+
+const ownerKeyOfRow = row => agentKey(row.connection_id || 'local', row.profile)
+
 /**
- * Parse `session.active_list`: each live chat's runtime `id`, stored id
- * (`session_key`) and `status` (waiting = an approval or question is pending).
+ * The agent whose gateway this window already has open: the only gateway the
+ * plugin asks for live status. The SDK has no request that is guaranteed not
+ * to start a stopped backend (`requestProfile` may cold-spawn one), so other
+ * agents are never polled and show "Status unavailable" instead of Idle.
+ * Matches the SDK's active connection and socket profile against the roster
+ * (roster profile or its backend profile); null when nothing matches.
  */
-export function parseActiveList(result) {
-  const byRuntime = {}
-  const waiting = new Set()
-  const working = new Set()
+export function openGatewayOwner(owners, connectionId, profile) {
+  const connection = connectionId || 'local'
+  const name = String(profile || '').trim() || 'default'
+  const list = Object.values(owners || {}).filter(owner => owner.connectionId === connection)
+
+  return list.find(owner => owner.profile === name) ?? list.find(owner => owner.backendProfile === name) ?? null
+}
+
+const emptyLive = () => ({ byRuntime: {}, waiting: new Set(), working: new Set(), covered: new Set(), failed: new Map() })
+
+/**
+ * Parse one gateway's `session.active_list` for `owner`: each live chat's
+ * runtime `id`, stored id (`session_key`) and `status` (waiting = an approval
+ * or question is pending). An item that names another profile is skipped: a
+ * shared gateway may list chats it cannot attribute to this owner.
+ */
+export function parseActiveList(result, owner) {
+  const live = emptyLive()
+
+  if (!owner) {
+    return live
+  }
+
+  live.covered.add(owner.key)
 
   for (const item of Array.isArray(result?.sessions) ? result.sessions : []) {
     if (!item || typeof item.id !== 'string') {
       continue
     }
 
+    if (typeof item.profile === 'string' && item.profile && item.profile !== owner.profile && item.profile !== owner.backendProfile) {
+      continue
+    }
+
     const stored = typeof item.session_key === 'string' && item.session_key ? item.session_key : item.id
-    byRuntime[item.id] = stored
+    const key = scopedKey(owner.connectionId, owner.profile, stored)
+    live.byRuntime[item.id] = key
 
     if (item.status === 'waiting') {
-      waiting.add(stored)
+      live.waiting.add(key)
     } else if (item.status === 'working' || item.status === 'starting') {
-      working.add(stored)
+      live.working.add(key)
     }
   }
 
-  return { byRuntime, waiting, working }
+  return live
 }
 
 /**
- * Routes whose gateway should be asked for live status: each agent runs its
- * own gateway, so one `session.active_list` only sees one agent. Only local
- * agents with a recently active chat are asked (plus the focused agent), so
- * idle agents' backends and remote machines are never woken.
+ * Live status from the open gateway only (`host.request` on the socket the
+ * window already holds; it never dials another backend). Never throws: a
+ * failed read is recorded in `failed`, and no owner is then covered. With no
+ * open owner nothing is covered and nothing is asked.
  */
-export function liveRoutes(rows, owners, focusedProfile) {
-  const keys = new Set()
-
-  if (focusedProfile) {
-    keys.add(agentKey('local', focusedProfile))
+export async function collectLive(api, owner) {
+  if (!owner || typeof api.request !== 'function') {
+    return emptyLive()
   }
 
-  for (const row of rows) {
-    if (row.is_active && (row.connection_id || 'local') === 'local') {
-      keys.add(agentKey('local', row.profile))
-    }
+  try {
+    return parseActiveList(await api.request('session.active_list', {}), owner)
+  } catch (error) {
+    const live = emptyLive()
+    live.failed.set(owner.key, errorText(error))
+
+    return live
   }
-
-  return [...keys]
-    .sort()
-    .map(key => owners?.[key]?.liveRoute)
-    .filter(Boolean)
-}
-
-/** Merge `session.active_list` from each route's gateway. Throws only if every route fails. */
-export async function collectLive(api, routes) {
-  const ask = route =>
-    typeof api.requestProfile === 'function'
-      ? api.requestProfile(route, 'session.active_list', {})
-      : api.request('session.active_list', {})
-  const settled = await Promise.allSettled(routes.map(ask))
-  const ok = settled.filter(result => result.status === 'fulfilled')
-
-  if (routes.length > 0 && ok.length === 0) {
-    const reasons = settled.map((result, i) => `${routes[i].profile}: ${errorText(result.reason)}`)
-
-    throw new Error(reasons.join(' | '))
-  }
-
-  return parseActiveList({ sessions: ok.flatMap(result => (Array.isArray(result.value?.sessions) ? result.value.sessions : [])) })
 }
 
 /** Errored runtime ids: an `error` event marks a session, its next `message.start` clears it. */
@@ -559,23 +612,38 @@ export function nextErrored(errored, event) {
   return errored
 }
 
-const toStored = (active, runtimeId) => active?.byRuntime?.[runtimeId] ?? runtimeId
-
-/** The live sets `statusBucket` reads, keyed by stored session id. */
+/**
+ * The live sets `statusBucket` reads, all keyed by `scopedKey`. Runtime ids
+ * (core's busy map, error events) count only when the open gateway's active
+ * list maps them to an owner; an unmapped runtime id is dropped rather than
+ * guessed. `covered` holds the agents whose live status was actually read.
+ */
 export function buildLive(active, erroredRuntime, busyBySession, unseen) {
+  const byRuntime = active?.byRuntime ?? {}
   const busy = new Set(active?.working ?? [])
+  const errored = new Set()
 
   for (const [runtimeId, isBusy] of Object.entries(busyBySession || {})) {
-    if (isBusy) {
-      busy.add(toStored(active, runtimeId))
+    if (isBusy && byRuntime[runtimeId]) {
+      busy.add(byRuntime[runtimeId])
     }
   }
 
+  for (const runtimeId of erroredRuntime || []) {
+    if (byRuntime[runtimeId]) {
+      errored.add(byRuntime[runtimeId])
+    }
+  }
+
+  const covered = new Set(active?.covered ?? [])
+
   return {
-    known: Boolean(active),
+    known: covered.size > 0,
+    covered,
+    failed: new Map(active?.failed ?? []),
     unseen: new Set(unseen || []),
     needsInput: new Set(active?.waiting ?? []),
-    errored: new Set([...(erroredRuntime || [])].map(runtimeId => toStored(active, runtimeId))),
+    errored,
     busy
   }
 }
@@ -584,34 +652,50 @@ export function buildLive(active, erroredRuntime, busyBySession, unseen) {
  * Finished, unseen chats the plugin tracks itself. Core's green "finished,
  * unread" dot lives in browser state the SDK cannot read, so mirror its rule:
  * a chat that was working at the last poll and no longer is, while you are in
- * another chat, becomes unseen. A chat that was only waiting does not (you
- * answered it). Working again, or focused, clears it.
- * Returns the same Set when nothing changed.
+ * another chat, becomes unseen. Only an owner this poll actually read can
+ * finish a chat: a failed, skipped or switched-away owner proves nothing. A
+ * chat that was only waiting does not (you answered it). Working again, or
+ * focused, clears it. Returns the same Set when nothing changed.
  */
-export function nextUnseen(unseen, previousActive, active, focusedId) {
+export function nextUnseen(unseen, previousActive, active, focusedKey) {
   const next = new Set(unseen)
+  const covered = active?.covered ?? new Set()
   const running = new Set([...(active?.working ?? []), ...(active?.waiting ?? [])])
 
-  for (const id of previousActive?.working ?? []) {
-    if (!running.has(id) && id !== focusedId) {
-      next.add(id)
+  for (const key of previousActive?.working ?? []) {
+    if (!running.has(key) && key !== focusedKey && covered.has(ownerOfKey(key))) {
+      next.add(key)
     }
   }
 
-  for (const id of running) {
-    next.delete(id)
+  for (const key of running) {
+    next.delete(key)
   }
 
-  if (focusedId) {
-    next.delete(focusedId)
+  if (focusedKey) {
+    next.delete(focusedKey)
   }
 
-  return next.size === unseen.size && [...next].every(id => unseen.has(id)) ? unseen : next
+  return next.size === unseen.size && [...next].every(key => unseen.has(key)) ? unseen : next
 }
 
 /** Poll the live list faster while something is working or waiting. */
 export function pollInterval(active) {
   return active && (active.waiting.size > 0 || active.working.size > 0) ? 5000 : 15000
+}
+
+/**
+ * The focused chat's scoped key: the SDK's connection-qualified focus owner,
+ * matched against the roster like `openGatewayOwner`. null when unknown.
+ */
+export function focusKey(owners, focusOwner, storedId) {
+  if (!storedId || !focusOwner) {
+    return null
+  }
+
+  const owner = openGatewayOwner(owners, focusOwner.connectionId, focusOwner.profile)
+
+  return owner ? scopedKey(owner.connectionId, owner.profile, storedId) : null
 }
 
 const LIVE_EVENTS = new Set([
@@ -702,14 +786,14 @@ export function groupLabel(group, owners, projectNames, t) {
  * Errored or Unread chat. From one of those, step to the next and wrap, so
  * repeated use walks the queue. null when nothing needs you.
  */
-export function nextNeedsYou(sorted, currentId) {
+export function nextNeedsYou(sorted, currentKey) {
   const queue = sorted.filter(entry => NEEDS_YOU.has(entry.bucket))
 
   if (queue.length === 0) {
     return null
   }
 
-  const index = queue.findIndex(entry => entry.row.id === currentId)
+  const index = queue.findIndex(entry => rowKey(entry.row) === currentKey)
 
   return index === -1 ? queue[0] : queue[(index + 1) % queue.length]
 }
@@ -729,7 +813,8 @@ export function openOptions(row, owner, event) {
 }
 
 const PREFS_KEY = 'prefs.v1'
-const UNSEEN_KEY = 'unseen.v1'
+// v2 holds owner-scoped keys; v1 held bare ids, which are ambiguous across owners and are dropped.
+const UNSEEN_KEY = 'unseen.v2'
 const UNSEEN_MAX = 200
 const COLLAPSED_KEY = 'collapsed.v1'
 
@@ -739,7 +824,7 @@ function createStore(ctx) {
   const collapsed = atom(savedCollapsed && typeof savedCollapsed === 'object' && !Array.isArray(savedCollapsed) ? savedCollapsed : {})
   const errored = atom(new Set())
   const savedUnseen = ctx.storage.get(UNSEEN_KEY, [])
-  const unseen = atom(new Set(Array.isArray(savedUnseen) ? savedUnseen.filter(id => typeof id === 'string') : []))
+  const unseen = atom(new Set(Array.isArray(savedUnseen) ? savedUnseen.filter(key => typeof key === 'string' && key.split('\n').length === 3) : []))
   let lastActive = null
 
   const setUnseen = next => {
@@ -755,23 +840,34 @@ function createStore(ctx) {
     errored,
     unseen,
     /** Feed each live poll: chats that stopped working while you were elsewhere become unseen. */
-    observeLive(active, focusedId) {
-      setUnseen(nextUnseen(unseen.get(), lastActive, active, focusedId))
+    observeLive(active, focusedKey) {
+      setUnseen(nextUnseen(unseen.get(), lastActive, active, focusedKey))
       lastActive = active
     },
-    /** A finished turn (message.complete) for a chat you are not in. */
-    markFinished(runtimeId, focusedId) {
-      const stored = lastActive?.byRuntime?.[runtimeId]
+    /** A finished turn (message.complete) on the open gateway for a chat you are not in. */
+    markFinished(runtimeId, focusedKey) {
+      const key = lastActive?.byRuntime?.[runtimeId]
 
-      if (stored && stored !== focusedId && !unseen.get().has(stored)) {
-        setUnseen(new Set(unseen.get()).add(stored))
+      if (key && key !== focusedKey && !unseen.get().has(key)) {
+        setUnseen(new Set(unseen.get()).add(key))
       }
     },
-    /** Opening a chat clears it. */
-    clearSeen(id) {
-      if (id && unseen.get().has(id)) {
+    /**
+     * Opening a chat clears it. `key` is the focused chat's scoped key; when
+     * the owner is unknown, a bare stored id clears only if exactly one
+     * owner holds that id.
+     */
+    clearSeen(key, storedId) {
+      let target = key && unseen.get().has(key) ? key : null
+
+      if (!target && !key && storedId) {
+        const matches = [...unseen.get()].filter(item => item.split('\n')[2] === storedId)
+        target = matches.length === 1 ? matches[0] : null
+      }
+
+      if (target) {
         const next = new Set(unseen.get())
-        next.delete(id)
+        next.delete(target)
         setUnseen(next)
       }
     },
@@ -815,6 +911,7 @@ const EN = {
     errored: 'Errored',
     unread: 'Unread',
     working: 'Working',
+    unknown: 'Status unavailable',
     draft: 'Draft',
     idle: 'Idle'
   },
@@ -834,9 +931,11 @@ const EN = {
   mainChat: label => `${label} (main chat)`,
   unavailable: {
     asleep: label => `${label} is asleep, so its chats are not listed.`,
-    unreachable: label => `${label} could not be reached, so its chats are not listed.`
+    unreachable: label => `${label} could not be reached, so its chats are not listed.`,
+    degraded: label => `${label}: some chats could not be read, so this list may be incomplete.`
   },
-  liveUnavailable: 'Live status is unavailable. Showing stored status only.',
+  liveUnavailable: 'Live status could not be read. Showing stored status only.',
+  liveOthers: 'Live status is read only from the agent open in this window. Other agents show Status unavailable.',
   openFailed: 'Could not open that chat.',
   next: {
     command: 'Next chat that needs me',
@@ -860,6 +959,7 @@ const JA = {
     errored: 'エラー',
     unread: '未読',
     working: '実行中',
+    unknown: '状態不明',
     draft: '下書き',
     idle: '待機中'
   },
@@ -879,9 +979,11 @@ const JA = {
   mainChat: label => `${label} (メインチャット)`,
   unavailable: {
     asleep: label => `${label} はスリープ中のため、そのチャットは表示されません。`,
-    unreachable: label => `${label} に接続できないため、そのチャットは表示されません。`
+    unreachable: label => `${label} に接続できないため、そのチャットは表示されません。`,
+    degraded: label => `${label}: 一部のチャットを読み込めなかったため、一覧が不完全な可能性があります。`
   },
   liveUnavailable: 'ライブの状態を取得できません。保存済みの状態のみ表示しています。',
+  liveOthers: 'ライブの状態は、このウィンドウで開いているエージェントからのみ取得します。他のエージェントは状態不明と表示されます。',
   openFailed: 'チャットを開けませんでした。',
   next: {
     command: '次の要対応チャット',
@@ -905,6 +1007,7 @@ const CSS = `
 .sss-dot[data-bucket=errored]{background:var(--portal-text-danger,var(--dt-destructive))}
 .sss-dot[data-bucket=unread]{background:var(--ui-success)}
 .sss-dot[data-bucket=working]{background:var(--ui-accent)}
+.sss-dot[data-bucket=unknown]{background:transparent;border:1px dashed var(--ui-text-quaternary)}
 .sss-dot[data-bucket=draft]{background:transparent;border:1px solid var(--ui-text-quaternary)}
 .sss-body{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:4px}
 .sss-note{display:flex;align-items:center;gap:6px;padding:12px 8px;color:var(--ui-text-tertiary)}
@@ -933,26 +1036,29 @@ const SESSIONS_KEY = [ID, 'sessions']
 const LIVE_KEY = [ID, 'live']
 
 const loadSessions = () => collectSessions(host)
-const focusedProfile = () => host.state.focusedSessionProfile?.get?.() || host.state.profile?.get?.() || null
-// One active list per agent gateway that may hold a live chat (see liveRoutes).
-const loadLiveFor = data => collectLive(host, liveRoutes(data?.rows ?? [], data?.agents ?? {}, focusedProfile()))
-const loadLive = () => loadLiveFor(queryClient.getQueryData(SESSIONS_KEY))
+const atomValue = name => host.state[name]?.get?.() ?? null
+// Live status comes only from the gateway this window already has open (see openGatewayOwner).
+const openOwnerFor = data => openGatewayOwner(data?.agents ?? {}, atomValue('connectionId'), atomValue('profile'))
+const loadLiveFor = data => collectLive(host, openOwnerFor(data))
+const currentKeyFor = data => focusKey(data?.agents ?? {}, atomValue('focusedSessionOwner'), atomValue('focusedStoredSessionId'))
 
 function useSessions() {
   return useQuery({ queryKey: SESSIONS_KEY, queryFn: loadSessions, staleTime: 10000, refetchInterval: 30000 })
 }
 
-const focusedStoredId = () => host.state.focusedStoredSessionId?.get?.() ?? null
+/** The live query function: read the open gateway, then feed the unseen tracker. */
+async function fetchLive(store, sessions) {
+  const data = sessions ?? queryClient.getQueryData(SESSIONS_KEY)
+  const active = await loadLiveFor(data)
+  store.observeLive(active, currentKeyFor(data))
+
+  return active
+}
 
 function useLive(store) {
   return useQuery({
     queryKey: LIVE_KEY,
-    queryFn: async () => {
-      const active = await loadLive()
-      store.observeLive(active, focusedStoredId())
-
-      return active
-    },
+    queryFn: () => fetchLive(store),
     staleTime: 2000,
     retry: false,
     refetchInterval: query => pollInterval(query.state.data)
@@ -1088,7 +1194,7 @@ function Row({ entry, owner, projectName, showAgent, showProject, current, t }) 
   })
 }
 
-function Group({ group, mode, owners, projectNames, collapsed, store, currentId, t }) {
+function Group({ group, mode, owners, projectNames, collapsed, store, currentKey, t }) {
   const rows = group.entries.map(entry =>
     jsx(
       Row,
@@ -1098,10 +1204,10 @@ function Group({ group, mode, owners, projectNames, collapsed, store, currentId,
         projectName: projectNames[entry.row.project_id] || null,
         showAgent: mode !== 'agents' || group.kind === 'messaging',
         showProject: mode !== 'projects' || group.kind === 'messaging',
-        current: currentId === entry.row.id,
+        current: currentKey === rowKey(entry.row),
         t
       },
-      `${entry.row.connection_id}:${entry.row.id}`
+      rowKey(entry.row)
     )
   )
 
@@ -1139,12 +1245,14 @@ function Panel({ store }) {
   const erroredRuntime = useValue(store.errored)
   const unseen = useValue(store.unseen)
   const busyBySession = useValue(host.state.busyBySession)
-  const currentId = useValue(host.state.focusedStoredSessionId)
+  const focusedId = useValue(host.state.focusedStoredSessionId)
+  const focusOwner = host.state.focusedSessionOwner ? useValue(host.state.focusedSessionOwner) : null
   const sessions = useSessions()
   const live = useLive(store)
   const owners = sessions.data?.agents ?? {}
   const projectNames = useProjectNames(owners).data ?? {}
   const view = buildView(sessions.data?.rows ?? [], buildLive(live.data, erroredRuntime, busyBySession, unseen), prefs)
+  const currentKey = focusKey(owners, focusOwner, focusedId)
 
   let body
 
@@ -1161,13 +1269,14 @@ function Panel({ store }) {
     body = jsx('div', { className: 'sss-note', children: t('emptyFiltered') })
   } else {
     body = view.groups.map(group =>
-      jsx(Group, { group, mode: prefs.mode, owners, projectNames, collapsed, store, currentId, t }, group.key)
+      jsx(Group, { group, mode: prefs.mode, owners, projectNames, collapsed, store, currentKey, t }, group.key)
     )
   }
 
   const notes = [
     ...(sessions.data?.unavailable ?? []).map(item => t(`unavailable.${item.reason}`, item.label)),
-    ...(live.isError ? [t('liveUnavailable')] : [])
+    ...(live.isError || (live.data?.failed?.size ?? 0) > 0 ? [t('liveUnavailable')] : []),
+    ...(view.sorted.some(entry => entry.bucket === 'unknown') ? [t('liveOthers')] : [])
   ]
 
   return jsxs('div', {
@@ -1180,21 +1289,31 @@ function Panel({ store }) {
   })
 }
 
+/**
+ * Fetch now, through the shared cache. `staleTime: 0` makes `fetchQuery`
+ * treat any cached value as stale, so the command never picks from an old
+ * list while the pane is closed or polling has stopped (`ensureQueryData`
+ * would return the cached value as-is).
+ */
+export function fetchFresh(client, queryKey, queryFn) {
+  return typeof client?.fetchQuery === 'function' ? client.fetchQuery({ queryKey, queryFn, staleTime: 0 }) : queryFn()
+}
+
 /** Palette command and keybind action: open the next chat that needs you. */
-async function openNextNeedsYou(store, t) {
+export async function openNextNeedsYou(store, t, client = queryClient) {
   try {
-    const sessions = await queryClient.ensureQueryData({ queryKey: SESSIONS_KEY, queryFn: loadSessions })
+    const sessions = await fetchFresh(client, SESSIONS_KEY, loadSessions)
     let active
 
     try {
-      active = await queryClient.ensureQueryData({ queryKey: LIVE_KEY, queryFn: () => loadLiveFor(sessions) })
+      active = await fetchFresh(client, LIVE_KEY, () => fetchLive(store, sessions))
     } catch {
       active = undefined
     }
 
     const live = buildLive(active, store.errored.get(), host.state.busyBySession.get(), store.unseen.get())
     const view = buildView(sessions?.rows ?? [], live, DEFAULT_PREFS)
-    const next = nextNeedsYou(view.sorted, host.state.focusedStoredSessionId.get())
+    const next = nextNeedsYou(view.sorted, currentKeyFor(sessions))
 
     if (!next) {
       host.notify({ kind: 'info', message: t('next.nothing') })
@@ -1215,7 +1334,7 @@ async function openNextNeedsYou(store, t) {
 export default {
   id: ID,
   name: 'Session Status Sidebar',
-  description: 'Every chat sorted by status (needs input, errored, unread, working) across agents and projects.',
+  description: 'Chats from all agents and projects sorted by status (needs input, errored, unread, working).',
   defaultEnabled: false,
   register(ctx) {
     ctx.i18n.register({ en: EN, ja: JA })
@@ -1242,12 +1361,12 @@ export default {
     const focus = host.state.focusedStoredSessionId
 
     if (focus && typeof focus.subscribe === 'function') {
-      ctx.onDispose(focus.subscribe(id => store.clearSeen(id)))
+      ctx.onDispose(focus.subscribe(id => store.clearSeen(currentKeyFor(queryClient.getQueryData(SESSIONS_KEY)), id)))
     }
 
     ctx.onEvent('*', event => {
       if (event?.type === 'message.complete' && typeof event.session_id === 'string') {
-        store.markFinished(event.session_id, focusedStoredId())
+        store.markFinished(event.session_id, currentKeyFor(queryClient.getQueryData(SESSIONS_KEY)))
       }
 
       const previous = store.errored.get()

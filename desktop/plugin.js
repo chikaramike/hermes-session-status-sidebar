@@ -1209,7 +1209,14 @@ export default {
       title: ctx.i18n.t('paneTitle'),
       // Join the right sidebar as a tab beside Overview. placement 'right' alone let the
       // pane land in its own column in a live test; the dock hint anchors it to Overview.
-      data: { placement: 'right', collapsible: true, dock: { pane: 'portal-overview', pos: 'center' }, width: '300px' },
+      data: {
+        placement: 'right',
+        collapsible: true,
+        dock: { pane: 'portal-overview', pos: 'center' },
+        width: '300px',
+        // Same size as core's tab icons (Files, Terminal); 'inbox' has a pixel-icon twin in the portal shell.
+        tabLead: () => jsx(Codicon, { name: 'inbox', size: '0.8125rem' })
+      },
       render: () => jsx(Panel, { store })
     })
 

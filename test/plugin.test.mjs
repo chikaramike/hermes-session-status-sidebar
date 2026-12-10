@@ -173,3 +173,15 @@ test('unseen chats persist, come from live edges and finished turns, and clear o
 
   for (const dispose of calls.dispose) dispose()
 })
+
+test('the pane tab shows an inbox icon like core tabs', async () => {
+  const { Codicon } = await import('@hermes/plugin-sdk')
+  const { ctx, calls } = fakeCtx()
+  plugin.register(ctx)
+  const pane = calls.register.find(c => c.area === 'panes')
+  assert.equal(typeof pane.data.tabLead, 'function')
+  const lead = pane.data.tabLead()
+  assert.equal(lead.type, Codicon)
+  assert.equal(lead.props.name, 'inbox')
+  for (const dispose of calls.dispose) dispose()
+})

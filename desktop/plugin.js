@@ -415,11 +415,13 @@ export async function collectSessions(api, now = Date.now() / 1000) {
     }
   }
 
-  for (const row of await collectMainChats(api, owners, rows, now, agents)) {
+  const main = await collectMainChats(api, owners, rows, now, agents)
+
+  for (const row of main.rows) {
     rows.push(row)
   }
 
-  return { rows, agents: owners, unavailable }
+  return { rows, agents: owners, unavailable, gateway: main.gateway }
 }
 
 /**
@@ -446,12 +448,14 @@ export function activeConnection(api, agents) {
  * when the connection cannot be told. Rows use the live tip id.
  * `include_sessions` is a read; core may repair a recoverably archived main
  * chat while answering it, which is core behavior, not a plugin write.
+ * Also returns which profiles the open gateway serves (`gateway`, see
+ * `servedOwners`), or null when the list could not be read.
  */
 async function collectMainChats(api, owners, rows, now, agents) {
   const connectionId = activeConnection(api, agents)
 
   if (typeof api.request !== 'function' || !connectionId) {
-    return []
+    return { rows: [], gateway: null }
   }
 
   let result
@@ -459,13 +463,21 @@ async function collectMainChats(api, owners, rows, now, agents) {
   try {
     result = await api.request('profiles.list', { include_sessions: true })
   } catch {
-    return []
+    return { rows: [], gateway: null }
   }
 
+  const profiles = Array.isArray(result?.profiles) ? result.profiles.filter(item => item && typeof item.name === 'string' && item.name) : []
+  const gateway = profiles.length
+    ? {
+        connectionId,
+        profiles: profiles.map(item => item.name),
+        defaultProfile: profiles.find(item => item.is_default === true)?.name ?? null
+      }
+    : null
   const seen = new Set(rows.map(rowKey))
   const out = []
 
-  for (const profile of Array.isArray(result?.profiles) ? result.profiles : []) {
+  for (const profile of profiles) {
     const main = profile?.canonical_session
     const owner = Object.values(owners).find(item => item.connectionId === connectionId && item.backendProfile === profile?.name)
     const id = main && (main.resolved_id || main.id)
@@ -494,7 +506,7 @@ async function collectMainChats(api, owners, rows, now, agents) {
     })
   }
 
-  return out
+  return { rows: out, gateway }
 }
 
 /**
@@ -561,6 +573,41 @@ export function openGatewayOwner(owners, connectionId, profile) {
   return list.find(owner => owner.profile === name) ?? list.find(owner => owner.backendProfile === name) ?? null
 }
 
+/**
+ * The agents whose live chats the open gateway's `session.active_list`
+ * lists, so a chat of theirs missing from it is idle, as core shows it.
+ * A shared gateway lists every profile it serves when the window is on its
+ * launch (default) profile; a window on another profile sees only that
+ * profile's chats (core `ws_legacy_fallback._own_profile_read`), and an
+ * isolated single-profile backend serves only itself. So: the open owner
+ * always; every owner on the open connection whose backend profile
+ * `profiles.list` returned, only when the open owner is that gateway's
+ * default profile. `gateway` is `{ connectionId, profiles, defaultProfile }`
+ * from `collectSessions`, or null when it could not be read.
+ */
+export function servedOwners(owner, owners, gateway) {
+  if (!owner) {
+    return []
+  }
+
+  const served =
+    gateway &&
+    gateway.connectionId === owner.connectionId &&
+    gateway.defaultProfile &&
+    owner.backendProfile === gateway.defaultProfile &&
+    Array.isArray(gateway.profiles)
+      ? new Set(gateway.profiles)
+      : null
+
+  if (!served) {
+    return [owner]
+  }
+
+  const list = Object.values(owners || {}).filter(item => item.connectionId === owner.connectionId && served.has(item.backendProfile))
+
+  return list.some(item => item.key === owner.key) ? list : [owner, ...list]
+}
+
 const emptyLive = () => ({
   byRuntime: {},
   waiting: new Set(),
@@ -623,7 +670,9 @@ export function parseActiveList(result, owner, options) {
     return live
   }
 
-  live.covered.add(owner.key)
+  for (const served of servedOwners(owner, options?.owners, options?.gateway)) {
+    live.covered.add(served.key)
+  }
 
   const owners = Object.values(options?.owners ?? { [owner.key]: owner }).filter(item => item.connectionId === owner.connectionId)
   const ownerByProfile = new Map(owners.map(item => [item.profile, item]))
@@ -1118,6 +1167,11 @@ const EN = {
   },
   liveUnavailable: 'Live status could not be read. Showing stored status only.',
   liveOthers: 'Live status is read only from the agent open in this window. Other agents show Status unavailable.',
+  liveFrom: (label, others) =>
+    others > 0
+      ? `Live status comes from ${label} and ${others} other agents on the same gateway. Agents elsewhere show Status unavailable.`
+      : `Live status comes from ${label} only. Other agents show Status unavailable.`,
+  liveNoOwner: 'The agent open in this window is not in this list, so live status is unavailable.',
   openFailed: 'Could not open that chat.',
   next: {
     command: 'Next chat that needs me',
@@ -1166,6 +1220,11 @@ const JA = {
   },
   liveUnavailable: 'ライブの状態を取得できません。保存済みの状態のみ表示しています。',
   liveOthers: 'ライブの状態は、このウィンドウで開いているエージェントからのみ取得します。他のエージェントは状態不明と表示されます。',
+  liveFrom: (label, others) =>
+    others > 0
+      ? `ライブの状態は ${label} と、同じゲートウェイの他の ${others} エージェントから取得します。それ以外のエージェントは状態不明と表示されます。`
+      : `ライブの状態は ${label} からのみ取得します。他のエージェントは状態不明と表示されます。`,
+  liveNoOwner: 'このウィンドウで開いているエージェントが一覧にないため、ライブの状態を取得できません。',
   openFailed: 'チャットを開けませんでした。',
   next: {
     command: '次の要対応チャット',
@@ -1221,7 +1280,8 @@ const loadSessions = () => collectSessions(host)
 const atomValue = name => host.state[name]?.get?.() ?? null
 // Live status comes only from the gateway this window already has open (see openGatewayOwner).
 const openOwnerFor = data => openGatewayOwner(data?.agents ?? {}, atomValue('connectionId'), atomValue('profile'))
-const loadLiveFor = data => collectLive(host, openOwnerFor(data), { owners: data?.agents ?? {}, rows: data?.rows ?? [] })
+const loadLiveFor = data =>
+  collectLive(host, openOwnerFor(data), { owners: data?.agents ?? {}, rows: data?.rows ?? [], gateway: data?.gateway ?? null })
 const currentKeyFor = data => focusKey(data?.agents ?? {}, atomValue('focusedSessionOwner'), atomValue('focusedStoredSessionId'))
 
 function useSessions() {
@@ -1420,6 +1480,19 @@ function Group({ group, mode, owners, projectNames, collapsed, store, currentKey
   })
 }
 
+/** The footer line naming where live status came from (only shown when some rows are unknown). */
+export function liveSourceNote(openOwner, covered, t) {
+  if (!openOwner) {
+    return t('liveNoOwner')
+  }
+
+  if (!covered || !covered.has(openOwner.key)) {
+    return t('liveOthers')
+  }
+
+  return t('liveFrom', `${openOwner.connectionLabel || openOwner.connectionId} / ${openOwner.label || openOwner.profile}`, covered.size - 1)
+}
+
 function Panel({ store }) {
   const t = usePluginI18n(ID)
   const prefs = useValue(store.prefs)
@@ -1458,7 +1531,7 @@ function Panel({ store }) {
   const notes = [
     ...(sessions.data?.unavailable ?? []).map(item => t(`unavailable.${item.reason}`, item.label)),
     ...(live.isError || (live.data?.failed?.size ?? 0) > 0 ? [t('liveUnavailable')] : []),
-    ...(view.sorted.some(entry => entry.bucket === 'unknown') ? [t('liveOthers')] : [])
+    ...(view.sorted.some(entry => entry.bucket === 'unknown') ? [liveSourceNote(openOwnerFor(sessions.data), live.data?.covered, t)] : [])
   ]
 
   return jsxs('div', {

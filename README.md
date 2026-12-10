@@ -17,7 +17,7 @@ Beta. Not yet published to the plugin catalog; install it by hand as described i
 - Filter by status, or show only chats that need you (Needs input, Errored, Unread). The count beside the filter toggles that view; it is amber only when a chat needs input or errored.
 - A "Next chat that needs me" palette command and an unbound keybind action. The command refreshes chat and live status before it picks a chat.
 - Each row's dot is core's own status dot, the same one the Chats sidebar shows. A chat the plugin sees working shows a spinner instead.
-- Clicking a row opens the chat in the center workspace (Cmd/Ctrl-click opens a new tab). The pane stays open.
+- Clicking a row opens the chat in the center workspace (Cmd/Ctrl-click opens a new tab). The pane stays open. Right-click a row for Open, Open in new tab and, for chats on the window's connection, Pin in Chats sidebar and Color. Archive, rename and delete are not available to plugins yet; use the Chats sidebar.
 - Read-only. It never answers approvals or questions; you answer those in the chat itself.
 
 ## Where status comes from, and its limits

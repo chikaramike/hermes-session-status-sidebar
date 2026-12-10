@@ -80,6 +80,16 @@ export const useValue = store => store.get()
 export const usePluginI18n = () => key => key
 
 export const Badge = component('Badge')
+export const ColorSwatches = component('ColorSwatches')
+export const ContextMenu = component('ContextMenu')
+export const ContextMenuContent = component('ContextMenuContent')
+export const ContextMenuItem = component('ContextMenuItem')
+export const ContextMenuSeparator = component('ContextMenuSeparator')
+export const ContextMenuSub = component('ContextMenuSub')
+export const ContextMenuSubContent = component('ContextMenuSubContent')
+export const ContextMenuSubTrigger = component('ContextMenuSubTrigger')
+export const ContextMenuTrigger = component('ContextMenuTrigger')
+export const PROFILE_SWATCHES = ['hsl(0 50% 50%)', 'hsl(30 50% 50%)']
 export const Button = component('Button')
 export const Codicon = component('Codicon')
 export const DisclosureCaret = component('DisclosureCaret')

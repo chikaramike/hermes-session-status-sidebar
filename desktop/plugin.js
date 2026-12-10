@@ -15,6 +15,15 @@ import {
   Badge,
   Button,
   Codicon,
+  ColorSwatches,
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuSub,
+  ContextMenuSubContent,
+  ContextMenuSubTrigger,
+  ContextMenuTrigger,
   DisclosureCaret,
   DropdownMenu,
   DropdownMenuContent,
@@ -25,6 +34,7 @@ import {
   host,
   KEYBINDS_AREA,
   PALETTE_AREA,
+  PROFILE_SWATCHES,
   queryClient,
   RowButton,
   SegmentedControl,
@@ -1234,6 +1244,14 @@ const EN = {
     reset: 'Show all statuses',
     needsYou: 'Needs you only'
   },
+  menu: {
+    open: 'Open',
+    openTab: 'Open in new tab',
+    pin: 'Pin in Chats sidebar',
+    unpin: 'Unpin from Chats sidebar',
+    color: 'Color',
+    colorClear: 'No color'
+  },
   readLocal: {
     label: 'Also read agents on this device',
     hint: 'Ask agents on this device for live status too. If an agent is stopped, this starts its gateway, which also runs its bots and scheduled jobs.'
@@ -1285,6 +1303,14 @@ const JA = {
     some: (count, total) => `${total} 件中 ${count} 件の状態`,
     reset: 'すべての状態を表示',
     needsYou: '要対応のみ'
+  },
+  menu: {
+    open: '開く',
+    openTab: '新しいタブで開く',
+    pin: 'チャット一覧にピン留め',
+    unpin: 'チャット一覧のピン留めを解除',
+    color: '色',
+    colorClear: '色なし'
   },
   readLocal: {
     label: 'このデバイスのエージェントも取得',
@@ -1344,6 +1370,7 @@ const CSS = `
 .sss-row-title,.sss-row-meta{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sss-row-title{color:var(--ui-text-primary)}
 .sss-row-meta{font-size:11px;color:var(--ui-text-quaternary)}
+.sss-swatches{padding:8px}
 .sss-count{cursor:pointer;border:0}
 .sss-spin{color:var(--ui-accent);font-size:0.875rem}
 .sss-row-status{flex-shrink:0;font-size:11px;color:var(--ui-text-tertiary)}
@@ -1538,7 +1565,76 @@ function Header({ prefs, store, needsYou, urgent = 0, t }) {
   })
 }
 
-function Row({ entry, owner, projectName, showAgent, showProject, current, t }) {
+/**
+ * Which right-click actions a row offers. Open and Open in new tab always.
+ * Pin and Color go through the SDK's `host.sessions` (the same client-side
+ * stores core's own menu writes, nothing on the gateway), and only for chats
+ * on the window's own connection, the ones core's Chats sidebar lists.
+ * Archive, rename and delete have no SDK action, so they are not offered.
+ */
+export function rowMenuActions(row, activeConnectionId, sessionsApi) {
+  const local = (row.connection_id || 'local') === (activeConnectionId || 'local')
+  const can = local && Boolean(sessionsApi)
+
+  return {
+    open: true,
+    openTab: true,
+    pin: can && typeof sessionsApi.pin === 'function',
+    color: can && typeof sessionsApi.setColor === 'function'
+  }
+}
+
+function RowMenu({ row, owner, t }) {
+  const actions = rowMenuActions(row, atomValue('connectionId'), host.sessions)
+  const items = [
+    jsx(ContextMenuItem, { onSelect: () => void openRow(row, owner, undefined, t), children: t('menu.open') }, 'open'),
+    jsx(ContextMenuItem, { onSelect: () => void openRow(row, owner, { metaKey: true }, t), children: t('menu.openTab') }, 'tab')
+  ]
+
+  if (actions.pin || actions.color) {
+    items.push(jsx(ContextMenuSeparator, {}, 'sep'))
+  }
+
+  if (actions.pin) {
+    items.push(
+      jsx(ContextMenuItem, { onSelect: () => host.sessions.pin(row.id, true), children: t('menu.pin') }, 'pin'),
+      jsx(ContextMenuItem, { onSelect: () => host.sessions.pin(row.id, false), children: t('menu.unpin') }, 'unpin')
+    )
+  }
+
+  if (actions.color) {
+    items.push(
+      jsxs(
+        ContextMenuSub,
+        {
+          children: [
+            jsx(ContextMenuSubTrigger, { children: t('menu.color') }),
+            jsx(ContextMenuSubContent, {
+              className: 'sss-swatches',
+              children: jsx(ColorSwatches, {
+                swatches: PROFILE_SWATCHES,
+                value: null,
+                onChange: color => host.sessions.setColor(row.id, color ?? null),
+                clearLabel: t('menu.colorClear')
+              })
+            })
+          ]
+        },
+        'color'
+      )
+    )
+  }
+
+  return jsx(ContextMenuContent, { children: items })
+}
+
+function Row(props) {
+  return jsxs(ContextMenu, {
+    children: [jsx(ContextMenuTrigger, { asChild: true, children: jsx(RowBody, props) }), jsx(RowMenu, { row: props.entry.row, owner: props.owner, t: props.t })]
+  })
+}
+
+function RowBody({ entry, owner, projectName, showAgent, showProject, current, t, ...rest }) {
   const { row, bucket } = entry
   const title = isMainChat(row) ? t('mainChat', owner?.label || row.profile) : row.title || row.preview || t('untitled')
   const meta = [showAgent ? owner?.label || row.profile : null, showProject ? projectName : null, isMessagingRow(row) ? row.source : null]
@@ -1546,6 +1642,7 @@ function Row({ entry, owner, projectName, showAgent, showProject, current, t }) 
     .join(' · ')
 
   return jsxs(RowButton, {
+    ...rest,
     className: 'sss-row',
     'data-bucket': bucket,
     'data-current': current,

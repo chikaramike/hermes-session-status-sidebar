@@ -62,8 +62,8 @@ function walk(node, out = []) {
     if (rendered === null) {
       out.push(`<${type.name}>`)
       walk(props.children, out)
-      for (const value of Object.values(props)) {
-        if (value && typeof value === 'object' && 'type' in value) walk(value, out)
+      for (const [key, value] of Object.entries(props)) {
+        if (key !== 'children' && value && typeof value === 'object' && 'type' in value) walk(value, out)
       }
     } else {
       walk(rendered, out)
@@ -294,5 +294,27 @@ describe('local reads switch', () => {
     store.setPrefs({ readLocal: true })
     assert.equal(store.prefs.get().readLocal, true)
     dispose()
+  })
+})
+
+describe('row right-click menu', () => {
+  test('every row is a context-menu trigger with Open and Open in new tab', () => {
+    const { pane, dispose } = setup()
+    const chat = { id: 'c', title: 'c', message_count: 3, profile: 'atlas', connection_id: 'local', source: 'desktop', last_active: 5 }
+    queryState({ sessions: { data: { rows: [chat], agents: OWNERS, unavailable: [] } } })
+    const text = walk(pane.render())
+    assert.equal(text.filter(item => item === '<ContextMenuTrigger>').length, 1)
+    assert.ok(text.includes('menu.open') && text.includes('menu.openTab'))
+    assert.ok(!text.some(item => /archive|delete|rename/i.test(item)))
+    dispose()
+  })
+
+  test('pin and color only for chats on the window connection, and only with the SDK action', async () => {
+    const { rowMenuActions } = await import('../desktop/plugin.js')
+    const api = { pin: () => undefined, setColor: () => undefined }
+    assert.deepEqual(rowMenuActions({ connection_id: 'harbor' }, 'harbor', api), { open: true, openTab: true, pin: true, color: true })
+    assert.deepEqual(rowMenuActions({ connection_id: 'local' }, 'harbor', api), { open: true, openTab: true, pin: false, color: false })
+    assert.deepEqual(rowMenuActions({ connection_id: null }, null, api), { open: true, openTab: true, pin: true, color: true })
+    assert.deepEqual(rowMenuActions({ connection_id: 'harbor' }, 'harbor', undefined), { open: true, openTab: true, pin: false, color: false })
   })
 })

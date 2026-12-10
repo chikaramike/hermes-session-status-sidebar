@@ -1,0 +1,14 @@
+{
+  "name": "hermes-session-status-sidebar",
+  "private": true,
+  "type": "module",
+  "description": "Development scripts only. The plugin itself is desktop/plugin.js and has no dependencies.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "check": "node --check desktop/plugin.js",
+    "test": "node --import ./test/loader.mjs --test \"test/**/*.test.mjs\""
+  }
+}

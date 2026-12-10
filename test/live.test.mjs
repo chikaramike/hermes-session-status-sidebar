@@ -220,3 +220,18 @@ describe('nextUnseen (plugin-tracked finished, unseen)', () => {
     assert.equal(statusBucket({ id: 'y', message_count: 3 }, live), 'idle')
   })
 })
+
+describe('unseen waits for core busy flag', () => {
+  test('a finished-but-still-busy chat stays Working until busy clears', () => {
+    const active = parseActiveList({ sessions: [{ id: 'rt-x', session_key: 'x', status: 'idle' }] })
+    const busy = buildLive(active, new Set(), { 'rt-x': true }, new Set(['x']))
+    assert.equal(statusBucket({ id: 'x', message_count: 3 }, busy), 'working')
+    const settled = buildLive(active, new Set(), { 'rt-x': false }, new Set(['x']))
+    assert.equal(statusBucket({ id: 'x', message_count: 3 }, settled), 'unread')
+  })
+
+  test('the stored server unread flag is not gated', () => {
+    const active = parseActiveList({ sessions: [{ id: 'rt-x', session_key: 'x', status: 'working' }] })
+    assert.equal(statusBucket({ id: 'x', unread: true, message_count: 3 }, buildLive(active, new Set(), {}, new Set())), 'unread')
+  })
+})

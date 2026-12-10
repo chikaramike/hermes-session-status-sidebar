@@ -68,7 +68,9 @@ export function statusBucket(row, live) {
   }
 
   // Unread: the stored server flag, or a turn the plugin saw finish while you were elsewhere.
-  if (row.unread || has(state.unseen, row.id)) {
+  // Plugin-tracked unseen waits until core's busy flag clears, so the label
+  // turns Unread together with core's green dot, not at message.complete.
+  if (row.unread || (has(state.unseen, row.id) && !has(state.busy, row.id))) {
     return 'unread'
   }
 

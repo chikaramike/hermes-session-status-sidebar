@@ -91,3 +91,60 @@ test('preferences persist through ctx.storage', () => {
 
   for (const dispose of calls.dispose) dispose()
 })
+
+test('register adds the next-chat palette command and an unbound keybind action', () => {
+  const { ctx, calls } = fakeCtx()
+  plugin.register(ctx)
+
+  const palette = calls.register.filter(c => c.area === 'palette')
+  const keybinds = calls.register.filter(c => c.area === 'keybinds')
+  assert.equal(palette.length, 1)
+  assert.equal(keybinds.length, 1)
+  assert.equal(typeof palette[0].data.run, 'function')
+  assert.equal(palette[0].data.action, keybinds[0].data.id)
+  assert.deepEqual(keybinds[0].data.defaults, [])
+  assert.equal(typeof keybinds[0].data.run, 'function')
+
+  for (const dispose of calls.dispose) dispose()
+})
+
+test('the next-chat command opens the most urgent chat, or says nothing needs you', async () => {
+  const { host } = await import('@hermes/plugin-sdk')
+  const saved = { ...host }
+  const opened = []
+  const notes = []
+  let rows = [
+    { id: 'idle', message_count: 3, last_active: 50, source: 'desktop' },
+    { id: 'unread', unread: true, message_count: 3, last_active: 10, source: 'desktop' },
+    { id: 'waiting', message_count: 3, last_active: 5, source: 'desktop' }
+  ]
+
+  Object.assign(host, {
+    agents: async () => ({ agents: [{ connectionId: 'local', connectionKind: 'local', profile: 'atlas' }] }),
+    listPersistedSessions: async () => ({ sessions: rows }),
+    request: async method => (method === 'session.active_list' ? { sessions: [{ id: 'rt-w', session_key: 'waiting', status: 'waiting' }] } : {}),
+    openSession: async (id, options) => opened.push([id, options]),
+    notify: note => notes.push(note)
+  })
+
+  try {
+    const { ctx, calls } = fakeCtx()
+    plugin.register(ctx)
+    const run = calls.register.find(c => c.area === 'palette').data.run
+
+    run()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.deepEqual(opened, [['waiting', { intent: 'in-place', profile: 'atlas' }]])
+
+    rows = [{ id: 'idle', message_count: 3, last_active: 50, source: 'desktop' }]
+    host.request = async () => ({ sessions: [] })
+    run()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(opened.length, 1)
+    assert.deepEqual(notes.map(n => n.kind), ['info'])
+
+    for (const dispose of calls.dispose) dispose()
+  } finally {
+    Object.assign(host, saved)
+  }
+})

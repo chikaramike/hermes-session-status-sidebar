@@ -23,6 +23,8 @@ import {
   DropdownMenuTrigger,
   GlyphSpinner,
   host,
+  KEYBINDS_AREA,
+  PALETTE_AREA,
   queryClient,
   RowButton,
   SegmentedControl,
@@ -522,6 +524,23 @@ export function groupLabel(group, owners, projectNames, t) {
   return group.kind === 'messaging' ? t('group.messaging') : t('group.all')
 }
 
+/**
+ * The chat "Next chat that needs me" opens: the most urgent Needs input,
+ * Errored or Unread chat. From one of those, step to the next and wrap, so
+ * repeated use walks the queue. null when nothing needs you.
+ */
+export function nextNeedsYou(sorted, currentId) {
+  const queue = sorted.filter(entry => NEEDS_YOU.has(entry.bucket))
+
+  if (queue.length === 0) {
+    return null
+  }
+
+  const index = queue.findIndex(entry => entry.row.id === currentId)
+
+  return index === -1 ? queue[0] : queue[(index + 1) % queue.length]
+}
+
 /** `host.openSession` options for a row: in place, or a new tab with Cmd/Ctrl like core. */
 export function openOptions(row, owner, event) {
   const options = {
@@ -610,7 +629,11 @@ const EN = {
     unreachable: label => `${label} could not be reached, so its chats are not listed.`
   },
   liveUnavailable: 'Live status is unavailable. Showing stored status only.',
-  openFailed: 'Could not open that chat.'
+  openFailed: 'Could not open that chat.',
+  next: {
+    command: 'Next chat that needs me',
+    nothing: 'No chat needs you right now.'
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -892,6 +915,34 @@ function Panel({ store }) {
   })
 }
 
+/** Palette command and keybind action: open the next chat that needs you. */
+async function openNextNeedsYou(store, t) {
+  try {
+    const sessions = await queryClient.ensureQueryData({ queryKey: SESSIONS_KEY, queryFn: loadSessions })
+    let active
+
+    try {
+      active = await queryClient.ensureQueryData({ queryKey: LIVE_KEY, queryFn: loadLive })
+    } catch {
+      active = undefined
+    }
+
+    const live = buildLive(active, store.errored.get(), host.state.busyBySession.get())
+    const view = buildView(sessions?.rows ?? [], live, DEFAULT_PREFS)
+    const next = nextNeedsYou(view.sorted, host.state.focusedStoredSessionId.get())
+
+    if (!next) {
+      host.notify({ kind: 'info', message: t('next.nothing') })
+      return
+    }
+
+    const owner = sessions.agents?.[agentKey(next.row.connection_id, next.row.profile)]
+    await host.openSession(next.row.id, openOptions(next.row, owner, null))
+  } catch (error) {
+    host.notify({ kind: 'error', message: `${t('openFailed')} ${errorText(error)}` })
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Plugin entry
 // ---------------------------------------------------------------------------
@@ -951,6 +1002,27 @@ export default {
       title: ctx.i18n.t('paneTitle'),
       data: { placement: 'right', width: '300px' },
       render: () => jsx(Panel, { store })
+    })
+
+    // Unbound by default so it cannot clash with core or another plugin; bind it in keyboard settings.
+    const runNext = () => void openNextNeedsYou(store, ctx.i18n.t)
+    const nextLabel = ctx.i18n.t('next.command')
+
+    ctx.register({
+      id: 'next-needs-you-key',
+      area: KEYBINDS_AREA,
+      data: { id: `${ID}.nextNeedsYou`, category: 'view', defaults: [], label: nextLabel, run: runNext }
+    })
+    ctx.register({
+      id: 'next-needs-you',
+      area: PALETTE_AREA,
+      data: {
+        id: `${ID}.nextNeedsYou`,
+        label: nextLabel,
+        action: `${ID}.nextNeedsYou`,
+        keywords: ['needs input', 'waiting', 'unread', 'errored', 'triage', 'inbox', 'status'],
+        run: runNext
+      }
     })
 
     return store

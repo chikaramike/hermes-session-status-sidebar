@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 
-import { DEFAULT_PREFS, groupLabel, normalizePrefs, STATUS_ORDER, toggleBucket } from '../desktop/plugin.js'
+import { DEFAULT_PREFS, groupLabel, nextNeedsYou, normalizePrefs, STATUS_ORDER, toggleBucket } from '../desktop/plugin.js'
 
 describe('normalizePrefs', () => {
   test('defaults: Agents, all statuses, not Needs you only', () => {
@@ -54,5 +54,25 @@ describe('groupLabel', () => {
     assert.equal(groupLabel({ kind: 'project', projectId: null }, owners, {}, t), 'group.noProject')
     assert.equal(groupLabel({ kind: 'messaging' }, owners, {}, t), 'group.messaging')
     assert.equal(groupLabel({ kind: 'all' }, owners, {}, t), 'group.all')
+  })
+})
+
+describe('nextNeedsYou', () => {
+  const entry = (id, bucket) => ({ row: { id }, bucket })
+  const sorted = [entry('a', 'needs-input'), entry('b', 'errored'), entry('c', 'unread'), entry('d', 'working')]
+
+  test('picks the most urgent chat that needs you', () => {
+    assert.equal(nextNeedsYou(sorted, null).row.id, 'a')
+  })
+
+  test('from a chat that needs you, moves to the next one and wraps', () => {
+    assert.equal(nextNeedsYou(sorted, 'a').row.id, 'b')
+    assert.equal(nextNeedsYou(sorted, 'c').row.id, 'a')
+  })
+
+  test('the only one that needs you is open: stay on it; none: null', () => {
+    assert.equal(nextNeedsYou([entry('a', 'unread'), entry('d', 'working')], 'a').row.id, 'a')
+    assert.equal(nextNeedsYou([entry('d', 'working')], null), null)
+    assert.equal(nextNeedsYou([], 'x'), null)
   })
 })

@@ -194,7 +194,7 @@ test('the next-chat command opens the most urgent chat, or says nothing needs yo
 
     run()
     await new Promise(resolve => setTimeout(resolve, 20))
-    assert.deepEqual(opened, [['waiting', { intent: 'in-place', profile: 'atlas' }]])
+    assert.deepEqual(opened, [['waiting', { intent: 'in-place', profile: 'atlas', route: { connectionId: 'local', mode: 'local', profile: 'atlas', targetProfile: 'atlas' } }]])
 
     // The cache now holds the first answer. The command must refetch, not reuse it (Evaluator S1).
     rows = [{ id: 'idle', message_count: 3, last_active: 50, source: 'desktop' }]

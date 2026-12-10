@@ -10,13 +10,13 @@ const ASLEEP = { connectionId: 'cloud', connectionKind: 'remote', connectionLabe
 
 function fakeApi({ agents, routes = [], pages = {}, failures = {} }) {
   const calls = []
-
-  return {
+  const api = {
     calls,
     agents: async () => ({ agents, sources: [], primaryConnectionId: 'local' }),
     profileRoutes: async () => routes,
+    // Like the real SDK: a null route is answered by the ACTIVE connection.
     listPersistedSessions: async (route, options) => {
-      const key = `${route ? route.connectionId : 'local'}:${options.profile}`
+      const key = `${route ? route.connectionId : api.state?.connectionId?.get?.() || 'local'}:${options.profile}`
       calls.push({ key, route, options })
 
       if (failures[key]) {
@@ -26,11 +26,30 @@ function fakeApi({ agents, routes = [], pages = {}, failures = {} }) {
       return { sessions: pages[key] ?? [], total: (pages[key] ?? []).length }
     }
   }
+
+  return api
 }
 
 describe('routeFor', () => {
-  test('local agents use the null route', () => {
-    assert.equal(routeFor(LOCAL, []), null)
+  test('local agents are pinned to the local connection, never the null (active) route', () => {
+    // A null route goes to the active connection: with a remote primary it read
+    // that machine's same-named profile as "this device" (Mike's Mac smoke test).
+    assert.deepEqual(routeFor(LOCAL, []), { connectionId: 'local', mode: 'local', profile: 'atlas', targetProfile: 'atlas' })
+    const registered = { connectionId: 'local', mode: 'local', profile: 'atlas', targetProfile: 'atlas', primary: true }
+    assert.equal(routeFor(LOCAL, [registered]), registered)
+    assert.equal(routeFor(null, []), null)
+  })
+
+  test('with a remote primary, the local agent list is read from this device', async () => {
+    const api = fakeApi({
+      agents: [LOCAL, { ...REMOTE, targetProfile: 'atlas', profile: 'atlas' }],
+      pages: { 'local:atlas': [{ id: 'mine' }], 'studio:atlas': [{ id: 'theirs' }] }
+    })
+    api.state = { connectionId: { get: () => 'studio' } }
+    const { rows } = await collectSessions(api)
+    assert.deepEqual(rows.filter(r => r.connection_id === 'local').map(r => r.id), ['mine'])
+    assert.deepEqual(rows.filter(r => r.connection_id === 'studio').map(r => r.id), ['theirs'])
+    assert.equal(api.calls.find(call => call.key === 'local:atlas').route.connectionId, 'local')
   })
 
   test('remote agents prefer the registry route, else build one', () => {
@@ -143,7 +162,7 @@ describe('collectSessions live routes', () => {
     assert.equal(agents[agentKey('local', 'atlas')].liveRoute, registered)
     assert.deepEqual(agents[agentKey('local', 'juniper')].liveRoute, { connectionId: 'local', mode: 'local', profile: 'juniper', targetProfile: 'juniper' })
     assert.deepEqual(agents[agentKey('studio', 'wren')].liveRoute, { connectionId: 'studio', mode: 'remote', profile: 'wren', targetProfile: 'default' })
-    assert.equal(agents[agentKey('local', 'atlas')].route, null, 'chat listing still uses the local null route')
+    assert.equal(agents[agentKey('local', 'atlas')].route, registered, 'chat listing is pinned to this device')
   })
 })
 
@@ -181,5 +200,18 @@ describe('agents main chats from profiles.list', () => {
     const api = fakeApi({ agents: [LOCAL], pages: { 'local:atlas': [{ id: 'a1' }] } })
     api.request = async () => { throw new Error('nope') }
     assert.deepEqual((await collectSessions(api, NOW)).rows.map(r => r.id), ['a1'])
+  })
+})
+
+describe('projectProfiles', () => {
+  test('only agents on the active connection: host.request answers from the active gateway', async () => {
+    const { projectProfiles } = await import('../desktop/plugin.js')
+    const owners = {
+      a: { connectionId: 'local', backendProfile: 'atlas' },
+      b: { connectionId: 'studio', backendProfile: 'default' },
+      c: { connectionId: 'studio', backendProfile: 'wren' }
+    }
+    assert.deepEqual(projectProfiles(owners, 'studio'), ['default', 'wren'])
+    assert.deepEqual(projectProfiles(owners, null), ['atlas'])
   })
 })

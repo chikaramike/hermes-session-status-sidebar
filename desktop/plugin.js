@@ -289,18 +289,25 @@ export function unavailableReason(error) {
   return /machine_asleep/.test(errorText(error)) ? 'asleep' : 'unreachable'
 }
 
-/** null for the local source; otherwise the registry's route, else one built from the roster row. */
+/**
+ * The route for an agent's chat list and row clicks: the registry's route,
+ * else one built from the roster row. Local agents are pinned to
+ * `connectionId: 'local'` too: a null route goes to the active connection,
+ * so with a remote primary it would read that machine's same-named profile
+ * as "this device" (core `api/client.ts` capabilityScoped notes the same).
+ */
 export function routeFor(agent, routes) {
-  if (!agent || agent.connectionKind === 'local') {
+  if (!agent) {
     return null
   }
 
-  const match = (routes || []).find(route => route.connectionId === agent.connectionId && route.profile === agent.profile)
+  const connectionId = agent.connectionId || 'local'
+  const match = (routes || []).find(route => route.connectionId === connectionId && route.profile === agent.profile)
 
   return (
     match ?? {
-      connectionId: agent.connectionId,
-      mode: 'remote',
+      connectionId,
+      mode: agent.connectionKind === 'local' || connectionId === 'local' ? 'local' : 'remote',
       profile: agent.profile,
       targetProfile: agent.targetProfile || agent.profile
     }
@@ -1307,8 +1314,18 @@ function useLive(store) {
   })
 }
 
+/**
+ * Backend profiles whose project names `host.request` can read: it answers
+ * from the active gateway, so only agents on the active connection qualify.
+ */
+export function projectProfiles(owners, activeConnectionId) {
+  const connection = activeConnectionId || 'local'
+
+  return [...new Set(Object.values(owners || {}).filter(owner => owner.connectionId === connection).map(owner => owner.backendProfile))].sort()
+}
+
 function useProjectNames(owners) {
-  const profiles = [...new Set(Object.values(owners).filter(owner => !owner.route).map(owner => owner.backendProfile))].sort()
+  const profiles = projectProfiles(owners, atomValue('connectionId'))
 
   return useQuery({
     queryKey: [ID, 'projects', profiles.join(',')],

@@ -11,8 +11,10 @@ import {
   collectSessions,
   eventFromOwner,
   nextErrored,
+  nextUnseen,
   parseActiveList,
   scopedKey,
+  servesSingleProfile,
   statusBucket
 } from '../desktop/plugin.js'
 
@@ -28,51 +30,72 @@ const row = (id, profile = 'atlas', connectionId = 'local', over = {}) => ({ id,
 const K = (id, profile = 'atlas', connectionId = 'local') => scopedKey(connectionId, profile, id)
 const bucket = (r, active, errored = new Set()) => statusBucket(r, buildLive(active, errored, {}))
 
-describe('R1: unlabelled live items (installed wire shape)', () => {
+describe('R1: fail-closed attribution (installed wire shape)', () => {
+  const OWNERS_MULTI = { [ATLAS.key]: ATLAS, 'agent:local:wren': owner('local', 'wren'), [STUDIO.key]: STUDIO }
+  const OWNERS_SINGLE = { [ATLAS.key]: ATLAS, [STUDIO.key]: STUDIO }
+
   test('the fixture has the installed shape: no profile field', () => {
     assert.equal(INSTALLED.sessions[0].session_key, 'same-id')
     assert.equal('profile' in INSTALLED.sessions[0], false)
   })
 
-  test('multiplexed: a foreign profile item with a same-id copy here is ambiguous, never Needs input (Evaluator R1 probe)', () => {
-    const rows = [row('same-id', 'atlas'), row('same-id', 'wren')]
-    const active = parseActiveList(INSTALLED, ATLAS, rows)
-    assert.equal(bucket(rows[0], active), 'unknown')
-    assert.equal(bucket(rows[1], active), 'unknown')
-    assert.equal(active.waiting.size, 0)
+  test('servesSingleProfile: only one roster agent on the owner\'s connection', () => {
+    assert.equal(servesSingleProfile(OWNERS_SINGLE, ATLAS), true)
+    assert.equal(servesSingleProfile(OWNERS_MULTI, ATLAS), false)
+    assert.equal(servesSingleProfile(OWNERS_MULTI, STUDIO), true)
+    assert.equal(servesSingleProfile(OWNERS_MULTI, null), false)
   })
 
-  test('multiplexed: an item whose id only another profile holds is not this owner\'s', () => {
-    const rows = [row('same-id', 'wren'), row('mine', 'atlas')]
-    const active = parseActiveList(INSTALLED, ATLAS, rows)
+  test('capped inventory: only atlas holds the id in collected rows, yet the unlabelled item is not atlas\'s (Evaluator R1 probe)', async () => {
+    // wren's copy is beyond the cap, hidden or unreadable: the sample cannot prove ownership.
+    const active = await collectLive({ request: async () => INSTALLED }, ATLAS, { singleProfile: servesSingleProfile(OWNERS_MULTI, ATLAS) })
     assert.equal(active.waiting.size, 0)
-    assert.equal(bucket(row('mine'), active), 'idle')
-    assert.equal(bucket(rows[0], active), 'unknown', 'wren is not the open owner, so not covered')
-  })
-
-  test('without collected rows, no unlabelled item is attributed', () => {
-    const active = parseActiveList(INSTALLED, ATLAS)
+    assert.equal(bucket(row('same-id'), active), 'unknown')
     assert.notEqual(bucket(row('same-id'), active), 'needs-input')
-    assert.equal(active.waiting.size, 0)
   })
 
-  test('dedicated: an id only this owner holds is attributed', () => {
-    const active = parseActiveList(INSTALLED, ATLAS, [row('same-id', 'atlas'), row('same-id', 'atlas', 'studio')])
-    assert.equal(bucket(row('same-id'), active), 'needs-input')
-    assert.equal(bucket(row('same-id', 'atlas', 'studio'), active), 'unknown', 'another connection is never covered by this list')
-  })
-
-  test('a labelled item counts only for its own profile', () => {
-    const labelled = { sessions: [{ ...INSTALLED.sessions[0], profile: 'wren' }] }
-    assert.equal(parseActiveList(labelled, ATLAS, [row('same-id')]).waiting.size, 0)
-    const mine = { sessions: [{ ...INSTALLED.sessions[0], profile: 'atlas' }] }
-    assert.equal(parseActiveList(mine, ATLAS, [row('same-id'), row('same-id', 'wren')]).waiting.size, 1)
-  })
-
-  test('collectLive passes rows through to attribution', async () => {
-    const active = await collectLive({ request: async () => INSTALLED }, ATLAS, [row('same-id'), row('same-id', 'wren')])
-    assert.equal(active.waiting.size, 0)
+  test('multiplexed: every unlabelled item is ambiguous; ids not listed are idle', () => {
+    const active = parseActiveList(INSTALLED, ATLAS, { singleProfile: false })
     assert.deepEqual([...active.ambiguous], [K('same-id')])
+    assert.equal(bucket(row('same-id'), active), 'unknown')
+    assert.equal(bucket(row('other'), active), 'idle')
+    assert.equal(bucket(row('same-id', 'wren'), active), 'unknown', 'wren is not covered')
+  })
+
+  test('older callers passing collected rows get no attribution', () => {
+    assert.equal(parseActiveList(INSTALLED, ATLAS, [row('same-id')]).waiting.size, 0)
+    assert.equal(parseActiveList(INSTALLED, ATLAS).waiting.size, 0)
+  })
+
+  test('single-profile gateway: unlabelled items are the owner\'s', () => {
+    const active = parseActiveList(INSTALLED, ATLAS, { singleProfile: true })
+    assert.equal(bucket(row('same-id'), active), 'needs-input')
+    assert.equal(bucket(row('same-id', 'atlas', 'studio'), active), 'unknown', 'another connection is never covered')
+  })
+
+  test('labelled items: own profile (and connection, when named) only', () => {
+    const item = INSTALLED.sessions[0]
+    const parse = extra => parseActiveList({ sessions: [{ ...item, ...extra }] }, ATLAS, { singleProfile: false })
+    assert.equal(parse({ profile: 'atlas' }).waiting.size, 1)
+    assert.equal(parse({ profile: 'atlas', connectionId: 'local' }).waiting.size, 1)
+    assert.equal(parse({ profile: 'atlas', connectionId: 'studio' }).waiting.size, 0)
+    assert.equal(parse({ profile: 'wren' }).waiting.size, 0)
+    assert.equal(parse({ connectionId: 'local' }).waiting.size, 0, 'a connection without a profile proves nothing')
+  })
+
+  test('ambiguity transition: a working chat that turns ambiguous is unknown, never Unread, and leaves no unseen mark (Evaluator R1 probe)', () => {
+    const before = parseActiveList({ sessions: [{ id: 'rt-a', session_key: 'chat', status: 'working' }] }, ATLAS, { singleProfile: true })
+    // The roster gains a second local agent: the same list is now ambiguous.
+    const after = parseActiveList({ sessions: [{ id: 'rt-a', session_key: 'chat', status: 'idle' }] }, ATLAS, { singleProfile: false })
+    const unseen = nextUnseen(new Set(), before, after, null)
+    assert.equal(unseen.size, 0)
+    assert.equal(statusBucket(row('chat'), buildLive(after, new Set(), {}, unseen)), 'unknown')
+    // An unseen mark from earlier is dropped and does not render as Unread.
+    const kept = nextUnseen(new Set([K('chat')]), before, after, null)
+    assert.equal(kept.has(K('chat')), false)
+    assert.equal(statusBucket(row('chat'), buildLive(after, new Set(), {}, new Set([K('chat')]))), 'unknown')
+    // The row's own stored unread flag is still a stored fact.
+    assert.equal(statusBucket(row('chat', 'atlas', 'local', { unread: true }), buildLive(after, new Set(), {})), 'unread')
   })
 })
 
@@ -88,8 +111,9 @@ describe('S-payload: a malformed success establishes nothing', () => {
 })
 
 describe('R2: gateway event ownership', () => {
-  test('eventFromOwner: untagged is the open gateway; tags must name the owner', () => {
-    assert.equal(eventFromOwner({ type: 'error' }, ATLAS), true)
+  test('eventFromOwner: tags must name the owner; untagged only from a single-profile gateway', () => {
+    assert.equal(eventFromOwner({ type: 'error' }, ATLAS), false, 'untagged on a possibly shared gateway is unknown')
+    assert.equal(eventFromOwner({ type: 'error' }, ATLAS, true), true)
     assert.equal(eventFromOwner({ type: 'error', connectionId: 'local', profile: 'atlas' }, ATLAS), true)
     assert.equal(eventFromOwner({ type: 'error', connectionId: 'studio', profile: 'default' }, ATLAS), false)
     assert.equal(eventFromOwner({ type: 'error', connectionId: 'local', profile: 'wren' }, ATLAS), false)
@@ -102,7 +126,7 @@ describe('R2: gateway event ownership', () => {
     const errored = nextErrored(new Set(), { type: 'error', session_id: 'rt-shared' }, STUDIO.key)
     assert.deepEqual([...errored], ['agent:studio:atlas\nrt-shared'])
     // Later the open gateway is local atlas, which reuses runtime id rt-shared.
-    const localActive = parseActiveList({ sessions: [{ id: 'rt-shared', session_key: 'local-chat', status: 'idle' }] }, ATLAS, [row('local-chat')])
+    const localActive = parseActiveList({ sessions: [{ id: 'rt-shared', session_key: 'local-chat', status: 'idle' }] }, ATLAS, { singleProfile: true })
     assert.equal(bucket(row('local-chat'), localActive, errored), 'idle')
     const own = nextErrored(new Set(), { type: 'error', session_id: 'rt-shared' }, ATLAS.key)
     assert.equal(bucket(row('local-chat'), localActive, own), 'errored')

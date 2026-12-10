@@ -43,13 +43,9 @@ const row = (id, profile = 'atlas', connectionId = 'local', over = {}) => ({
 })
 const K = (id, profile = 'atlas', connectionId = 'local') => scopedKey(connectionId, profile, id)
 
-// A dedicated gateway: every listed stored id belongs to the owner's own
-// collected rows, and to no other profile.
-const ownRows = (result, owner_) =>
-  (Array.isArray(result?.sessions) ? result.sessions : [])
-    .filter(item => item && typeof item.id === 'string')
-    .map(item => ({ id: item.session_key || item.id, profile: owner_.profile, connection_id: owner_.connectionId }))
-const P = (result, owner_ = ATLAS) => parseActiveList(result, owner_, owner_ ? ownRows(result, owner_) : [])
+// A gateway proven to serve one profile: its unlabelled items are the owner's.
+const SINGLE = { singleProfile: true }
+const P = (result, owner_ = ATLAS) => parseActiveList(result, owner_, SINGLE)
 
 const ACTIVE = {
   sessions: [
@@ -118,7 +114,7 @@ describe('collectLive (B1: never dials another backend)', () => {
 
   test('asks only the open gateway, through host.request', async () => {
     const fake = api(() => ACTIVE)
-    const live = await collectLive(fake, ATLAS, ownRows(ACTIVE, ATLAS))
+    const live = await collectLive(fake, ATLAS, SINGLE)
     assert.deepEqual(fake.calls, [['session.active_list', {}]])
     assert.deepEqual([...live.covered], ['agent:local:atlas'])
     assert.deepEqual([...live.waiting], [K('stored-1')])

@@ -70,17 +70,21 @@ export function statusBucket(row, live) {
     return 'errored'
   }
 
-  // Unread: the stored server flag, or a turn the plugin saw finish (on a read
-  // owner) while you were elsewhere. Plugin-tracked unseen waits until busy
-  // clears, so the label turns Unread together with core's green dot.
-  if (row.unread || (has(state.unseen, key) && !has(state.busy, key))) {
+  // The row's own stored unread flag is a stored fact.
+  if (row.unread) {
     return 'unread'
   }
 
-  // The open gateway listed a live chat with this id, but another profile
-  // holds the same id: whose it is cannot be told, so it is not shown as idle.
+  // The open gateway listed a live chat with this id but did not prove whose
+  // it is: Status unavailable, never another agent's status or a tracked Unread.
   if (has(state.ambiguous, key)) {
     return 'unknown'
+  }
+
+  // A turn the plugin saw finish on a read owner while you were elsewhere.
+  // It waits until busy clears, so it turns Unread with core's green dot.
+  if (has(state.unseen, key) && !has(state.busy, key)) {
+    return 'unread'
   }
 
   if (has(state.busy, key)) {
@@ -566,23 +570,34 @@ const emptyLive = () => ({
 })
 
 /**
+ * Whether the open gateway can only be serving `owner`: the roster lists no
+ * other agent on the owner's connection. A launch gateway that multiplexes
+ * several profiles lists every live chat in its process without naming the
+ * profile, so only a single-profile connection makes an unlabelled item
+ * provably this owner's.
+ */
+export function servesSingleProfile(owners, owner) {
+  return Boolean(owner) && Object.values(owners || {}).filter(item => item.connectionId === owner.connectionId).length === 1
+}
+
+/**
  * Parse the open gateway's `session.active_list` for `owner`: each live chat's
  * runtime `id`, stored id (`session_key`) and `status` (waiting = an approval
  * or question is pending).
  *
- * The list names no profile, and a launch gateway that multiplexes several
- * profiles lists every live chat in its process. So an unlabelled item is
- * attributed to `owner` only when its stored id belongs, among the collected
- * `rows` on the owner's connection, to this owner and to no other profile.
- * An id this owner shares with another profile (a copied or imported
- * history) is ambiguous: that chat shows Status unavailable. Anything else is
- * not this owner's and is left out. An item that names a profile is kept only
- * when it names this owner. Absence from the list still means the owner's
- * chats are not live, because every live chat of the open gateway's process
- * is listed. A response without a `sessions` array establishes nothing.
+ * Fail closed: an item counts for `owner` only when its ownership is
+ * authoritative, that is, it names this owner's profile (and connection, when
+ * it names one), or `singleProfile` proves the gateway serves only this owner.
+ * An unlabelled item on a gateway that may serve several profiles is
+ * ambiguous: this owner's chat with that id shows Status unavailable, never
+ * another agent's status. An item that names another owner is skipped.
+ * Absence from the list still means the owner's chats are not live: every
+ * live chat of the open gateway's process is listed. A response without a
+ * `sessions` array establishes nothing.
  */
-export function parseActiveList(result, owner, rows) {
+export function parseActiveList(result, owner, options) {
   const live = emptyLive()
+  const singleProfile = options?.singleProfile === true
 
   if (!owner) {
     return live
@@ -596,16 +611,6 @@ export function parseActiveList(result, owner, rows) {
 
   live.covered.add(owner.key)
 
-  const profilesById = new Map()
-
-  for (const row of rows || []) {
-    if ((row.connection_id || 'local') === owner.connectionId) {
-      const profiles = profilesById.get(row.id) ?? new Set()
-      profiles.add(row.profile)
-      profilesById.set(row.id, profiles)
-    }
-  }
-
   for (const item of result.sessions) {
     if (!item || typeof item.id !== 'string') {
       continue
@@ -613,22 +618,18 @@ export function parseActiveList(result, owner, rows) {
 
     const stored = typeof item.session_key === 'string' && item.session_key ? item.session_key : item.id
     const key = scopedKey(owner.connectionId, owner.profile, stored)
+    const profile = typeof item.profile === 'string' && item.profile ? item.profile : null
+    const connection = typeof item.connectionId === 'string' && item.connectionId ? item.connectionId : null
 
-    if (typeof item.profile === 'string' && item.profile) {
-      if (item.profile !== owner.profile && item.profile !== owner.backendProfile) {
+    if (profile || connection) {
+      const mine = profile && (profile === owner.profile || profile === owner.backendProfile) && (!connection || connection === owner.connectionId)
+
+      if (!mine) {
         continue
       }
-    } else {
-      const profiles = profilesById.get(stored)
-
-      if (!profiles?.has(owner.profile)) {
-        continue
-      }
-
-      if (profiles.size > 1) {
-        live.ambiguous.add(key)
-        continue
-      }
+    } else if (!singleProfile) {
+      live.ambiguous.add(key)
+      continue
     }
 
     live.byRuntime[item.id] = key
@@ -649,13 +650,13 @@ export function parseActiveList(result, owner, rows) {
  * failed read is recorded in `failed`, and no owner is then covered. With no
  * open owner nothing is covered and nothing is asked.
  */
-export async function collectLive(api, owner, rows) {
+export async function collectLive(api, owner, options) {
   if (!owner || typeof api.request !== 'function') {
     return emptyLive()
   }
 
   try {
-    return parseActiveList(await api.request('session.active_list', {}), owner, rows)
+    return parseActiveList(await api.request('session.active_list', {}), owner, options)
   } catch (error) {
     const live = emptyLive()
     live.failed.set(owner.key, errorText(error))
@@ -665,12 +666,12 @@ export async function collectLive(api, owner, rows) {
 }
 
 /**
- * Whether a gateway event comes from `owner`'s gateway. Registry sockets tag
- * their events with `connectionId` and `profile`; the primary socket's events
- * are untagged. An untagged event is the open gateway's; a tagged event counts
- * only when its tags name `owner`. A partly tagged or foreign event does not.
+ * Whether a gateway event provably comes from `owner`. An event tagged with
+ * `connectionId` and `profile` counts when both name `owner`. An untagged
+ * event counts only when `singleProfile` proves the open gateway serves
+ * nobody else. A partly tagged, foreign or unprovable event does not count.
  */
-export function eventFromOwner(event, owner) {
+export function eventFromOwner(event, owner, singleProfile = false) {
   if (!owner || !event) {
     return false
   }
@@ -679,7 +680,7 @@ export function eventFromOwner(event, owner) {
   const profile = typeof event.profile === 'string' && event.profile ? event.profile : null
 
   if (!connectionId && !profile) {
-    return true
+    return singleProfile === true
   }
 
   return connectionId === owner.connectionId && (profile === owner.profile || profile === owner.backendProfile)
@@ -767,12 +768,18 @@ export function buildLive(active, erroredRuntime, busyBySession, unseen) {
 export function nextUnseen(unseen, previousActive, active, focusedKey) {
   const next = new Set(unseen)
   const covered = active?.covered ?? new Set()
+  const ambiguous = active?.ambiguous ?? new Set()
   const running = new Set([...(active?.working ?? []), ...(active?.waiting ?? [])])
 
   for (const key of previousActive?.working ?? []) {
-    if (!running.has(key) && key !== focusedKey && covered.has(ownerOfKey(key))) {
+    if (!running.has(key) && !ambiguous.has(key) && key !== focusedKey && covered.has(ownerOfKey(key))) {
       next.add(key)
     }
+  }
+
+  // An ambiguous id proves nothing about this owner's chat: drop any unseen mark.
+  for (const key of ambiguous) {
+    next.delete(key)
   }
 
   for (const key of running) {
@@ -1146,7 +1153,8 @@ const loadSessions = () => collectSessions(host)
 const atomValue = name => host.state[name]?.get?.() ?? null
 // Live status comes only from the gateway this window already has open (see openGatewayOwner).
 const openOwnerFor = data => openGatewayOwner(data?.agents ?? {}, atomValue('connectionId'), atomValue('profile'))
-const loadLiveFor = data => collectLive(host, openOwnerFor(data), data?.rows ?? [])
+const singleFor = data => servesSingleProfile(data?.agents ?? {}, openOwnerFor(data))
+const loadLiveFor = data => collectLive(host, openOwnerFor(data), { singleProfile: singleFor(data) })
 const currentKeyFor = data => focusKey(data?.agents ?? {}, atomValue('focusedSessionOwner'), atomValue('focusedStoredSessionId'))
 
 function useSessions() {
@@ -1476,7 +1484,7 @@ export default {
       const owner = openOwnerFor(data)
 
       // Errors and completions count only when the event provably comes from the open gateway.
-      if (eventFromOwner(event, owner)) {
+      if (eventFromOwner(event, owner, singleFor(data))) {
         if (event.type === 'message.complete' && typeof event.session_id === 'string') {
           store.markFinished(event.session_id, currentKeyFor(data), owner.key)
         }

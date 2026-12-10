@@ -101,6 +101,28 @@ test('an error event from the open gateway marks the session errored, scoped to 
     for (const dispose of calls.dispose) dispose()
   }))
 
+test('untagged events on a gateway that may serve several agents change nothing', async () => {
+  const { host, queryClient } = await import('@hermes/plugin-sdk')
+  const savedState = host.state
+  const savedData = queryClient.getQueryData(SESSIONS_KEY)
+  const wren = { key: 'agent:local:wren', connectionId: 'local', profile: 'wren', backendProfile: 'wren', route: null }
+  host.state = { ...host.state, profile: { get: () => 'atlas' }, connectionId: { get: () => 'local' } }
+  queryClient.setQueryData(SESSIONS_KEY, { ...OPEN_ATLAS, agents: { ...OPEN_ATLAS.agents, [wren.key]: wren } })
+
+  try {
+    const { ctx, calls } = fakeCtx()
+    const store = plugin.register(ctx)
+    calls.onEvent[0].listener({ type: 'error', session_id: 'rt-1' })
+    assert.equal(store.errored.get().size, 0)
+    calls.onEvent[0].listener({ type: 'error', session_id: 'rt-2', connectionId: 'local', profile: 'atlas' })
+    assert.deepEqual([...store.errored.get()], ['agent:local:atlas\nrt-2'])
+    for (const dispose of calls.dispose) dispose()
+  } finally {
+    host.state = savedState
+    queryClient.setQueryData(SESSIONS_KEY, savedData)
+  }
+})
+
 test('with no open owner, events change nothing', () => {
   const { ctx, calls } = fakeCtx()
   const store = plugin.register(ctx)

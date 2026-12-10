@@ -4,13 +4,20 @@ Instructions for AI coding agents working in this repository. Human contributors
 
 ## Purpose
 
-Session Status Sidebar is a Hermes Desktop plugin. It shows one panel listing every chat sorted by status (Needs input, Errored, Unread, Working, Draft, Idle) across all agents and projects. Clicking a row opens that chat in the center workspace while the panel stays open. It is a community stopgap for the feature request [NousResearch/hermes-agent#167238](https://github.com/NousResearch/hermes-agent/issues/167238).
+Session Status Sidebar is a Hermes Desktop plugin. It shows one panel listing chats from all agents and projects, sorted by status (Needs input, Errored, Unread, Working, Status unavailable, Draft, Idle). Clicking a row opens that chat in the center workspace while the panel stays open. It is a community stopgap for the feature request [NousResearch/hermes-agent#167238](https://github.com/NousResearch/hermes-agent/issues/167238).
 
-Status: early scaffold. `desktop/plugin.js` registers nothing yet and ships with `defaultEnabled: false`.
+Status: pre-release, not yet in the plugin catalog. `desktop/plugin.js` registers the pane, a palette command and a keybind action, and ships with `defaultEnabled: false`.
+
+Design rules that tests enforce:
+
+- Live status is read only from the gateway the window already has open (`host.request`). Never call `host.requestProfile` for status: it may start a stopped agent backend. Agents that are not read show "Status unavailable", never Idle.
+- Status identity is connection + profile + stored chat id (`rowKey`) for dedup, status sets, unseen storage and focus matching.
+- A successful list response that carries `errors` or `storage` problems is shown as degraded, never as an empty list.
+- Fail closed on ownership: a live item or event counts for an agent only when ownership is authoritative (it names that agent's profile and connection, or the open connection serves a single agent). Anything unproven or ambiguous renders "Status unavailable", never another agent's status, and never creates or keeps Unread.
 
 ## Read first
 
-1. [README.md](README.md): what the plugin does and the planned behavior.
+1. [README.md](README.md): what the plugin does, where status comes from, and its limits.
 2. [CONTRIBUTING.md](CONTRIBUTING.md): ground rules, checks and commit format.
 3. [plugin.yaml](plugin.yaml): the catalog manifest (name, version, `requires_hermes`).
 4. `desktop/plugin.js`: the whole plugin, one file.
@@ -38,12 +45,11 @@ These follow the Hermes plugin catalog admission rules. Breaking one can get the
 Before claiming a change is done, run and report:
 
 ```sh
-node --check desktop/plugin.js
-grep -nE 'fetch|XMLHttpRequest|WebSocket|eval\(|new Function|import\(|approval\.respond|clarify\.respond|restartGateway|data-slot|data-sidebar|data-testid|MutationObserver|window\.hermesDesktop' desktop/plugin.js
-grep -nE "from '[^']+'" desktop/plugin.js
+sh scripts/static-check.sh
+npm test
 ```
 
-Expected: `node --check` exits 0, the first grep prints nothing, and the second grep lists only the three allowed specifiers. Unit tests (`node --test`) and CI arrive with the first working version; when they exist, they must pass too. For Markdown changes, check that relative links resolve.
+Expected: the static check prints `static-check: OK` and every test passes. For Markdown changes, check that relative links resolve.
 
 In-app behavior (panel placement, row clicks) can only be verified in a running Hermes Desktop. State plainly when that was not tested.
 

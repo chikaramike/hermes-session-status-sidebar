@@ -489,7 +489,8 @@ async function collectMainChats(api, owners, rows, now, agents) {
       is_active: now - lastActive < 300,
       connection_id: connectionId,
       profile: owner.profile,
-      backend_profile: owner.backendProfile
+      backend_profile: owner.backendProfile,
+      ...(main.id && main.id !== id ? { _lineage_root_id: main.id } : {})
     })
   }
 
@@ -587,6 +588,28 @@ const emptyLive = () => ({
  * (absence means not live) is claimed for the open agent only. A response
  * without a `sessions` array establishes nothing.
  */
+/**
+ * The stored ids a loaded row answers to: its own id plus its compression
+ * lineage (`_lineage_root_id`, `_lineage_ids`), the same aliases core's
+ * `lineageAliases` uses, so a live status keyed to the root or an
+ * intermediate segment reaches the loaded tip row.
+ */
+export function rowAliases(row) {
+  const ids = new Set([row.id])
+
+  if (typeof row._lineage_root_id === 'string' && row._lineage_root_id) {
+    ids.add(row._lineage_root_id)
+  }
+
+  for (const id of Array.isArray(row._lineage_ids) ? row._lineage_ids : []) {
+    if (typeof id === 'string' && id) {
+      ids.add(id)
+    }
+  }
+
+  return ids
+}
+
 export function parseActiveList(result, owner, options) {
   const live = emptyLive()
 
@@ -606,14 +629,29 @@ export function parseActiveList(result, owner, options) {
   const ownerByProfile = new Map(owners.map(item => [item.profile, item]))
   const holders = new Map()
 
+  // alias -> owner key -> { holder, ids: loaded row ids of that owner answering to the alias }
   for (const row of Array.isArray(options?.rows) ? options.rows : []) {
     const holder = (row.connection_id || 'local') === owner.connectionId && ownerByProfile.get(row.profile)
 
-    if (holder) {
-      const set = holders.get(row.id) ?? new Map()
-      set.set(holder.key, holder)
-      holders.set(row.id, set)
+    if (!holder) {
+      continue
     }
+
+    for (const alias of rowAliases(row)) {
+      const byOwner = holders.get(alias) ?? new Map()
+      const entry = byOwner.get(holder.key) ?? { holder, ids: new Set() }
+      entry.ids.add(row.id)
+      byOwner.set(holder.key, entry)
+      holders.set(alias, byOwner)
+    }
+  }
+
+  // The keys a status for `stored` lands on for one owner: its loaded rows
+  // answering to that id (lineage aliases included), else the id itself.
+  const keysFor = (target, stored) => {
+    const ids = holders.get(stored)?.get(target.key)?.ids
+
+    return [...(ids?.size ? ids : [stored])].map(id => scopedKey(target.connectionId, target.profile, id))
   }
 
   for (const item of result.sessions) {
@@ -631,30 +669,34 @@ export function parseActiveList(result, owner, options) {
         target = owners.find(item_ => item_.profile === profile || item_.backendProfile === profile) ?? null
       }
     } else {
-      const set = holders.get(stored)
+      const byOwner = holders.get(stored)
 
-      if (set?.size > 1) {
-        for (const holder of set.values()) {
-          live.ambiguous.add(scopedKey(holder.connectionId, holder.profile, stored))
+      if (byOwner?.size > 1) {
+        for (const { holder } of byOwner.values()) {
+          for (const key of keysFor(holder, stored)) {
+            live.ambiguous.add(key)
+          }
         }
 
         continue
       }
 
-      target = set ? [...set.values()][0] : null
+      target = byOwner ? [...byOwner.values()][0].holder : null
     }
 
     if (!target) {
       continue
     }
 
-    const key = scopedKey(target.connectionId, target.profile, stored)
-    live.byRuntime[item.id] = key
+    const keys = keysFor(target, stored)
+    live.byRuntime[item.id] = keys[0]
 
-    if (item.status === 'waiting') {
-      live.waiting.add(key)
-    } else if (item.status === 'working' || item.status === 'starting') {
-      live.working.add(key)
+    for (const key of keys) {
+      if (item.status === 'waiting') {
+        live.waiting.add(key)
+      } else if (item.status === 'working' || item.status === 'starting') {
+        live.working.add(key)
+      }
     }
   }
 

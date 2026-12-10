@@ -13,6 +13,7 @@ import {
   nextErrored,
   nextUnseen,
   parseActiveList,
+  rowAliases,
   scopedKey,
   statusBucket
 } from '../desktop/plugin.js'
@@ -158,6 +159,13 @@ describe('R3: main chats bound to the active gateway source', () => {
     assert.deepEqual(rows.filter(r => r.id === 'main-1').map(r => [r.connection_id, r.profile]), [['studio', 'atlas']])
   })
 
+  test('a compressed main chat keeps its root id as a lineage alias', async () => {
+    const compressed = { ...api('local'), request: async method => (method === 'profiles.list' ? { profiles: [{ name: 'atlas', canonical_session: { id: 'main-root', resolved_id: 'main-tip', message_count: 4 } }] } : {}) }
+    const { rows } = await collectSessions(compressed)
+    const main = rows.find(r => r.id === 'main-tip')
+    assert.equal(main._lineage_root_id, 'main-root')
+  })
+
   test('a local active gateway: its main chat is local', async () => {
     const { rows } = await collectSessions(api('local'))
     assert.deepEqual(rows.filter(r => r.id === 'main-1').map(r => r.connection_id), ['local'])
@@ -172,5 +180,51 @@ describe('R3: main chats bound to the active gateway source', () => {
     assert.equal(activeConnection({ state: { connectionId: { get: () => 'studio' } } }, [LOCAL, REMOTE]), 'studio')
     assert.equal(activeConnection({ state: {} }, [LOCAL]), 'local')
     assert.equal(activeConnection({}, [LOCAL, REMOTE]), null)
+  })
+})
+
+describe('CP1: compression lineage aliases (core lineageAliases parity)', () => {
+  const WREN = owner('local', 'wren')
+  const OWNERS = { [ATLAS.key]: ATLAS, [WREN.key]: WREN }
+  const tip = (profile = 'atlas', over = {}) => row('tip', profile, 'local', { _lineage_root_id: 'root', _lineage_ids: ['root', 'middle', 'tip'], ...over })
+  const parse = (items, rows) => parseActiveList({ sessions: items }, ATLAS, { owners: OWNERS, rows })
+
+  test('rowAliases: id, root and lineage ids', () => {
+    assert.deepEqual([...rowAliases(tip())].sort(), ['middle', 'root', 'tip'])
+    assert.deepEqual([...rowAliases(row('plain'))], ['plain'])
+  })
+
+  test('Waiting keyed to the root reaches the loaded tip row (Evaluator CP1 probe)', () => {
+    const active = parse([{ id: 'rt-1', session_key: 'root', status: 'waiting' }], [tip()])
+    assert.equal(bucket(tip(), active), 'needs-input')
+    assert.equal(active.byRuntime['rt-1'], K('tip'))
+  })
+
+  test('Working keyed to an intermediate segment reaches the loaded tip row (Evaluator CP1 probe)', () => {
+    assert.equal(bucket(tip(), parse([{ id: 'rt-2', session_key: 'middle', status: 'working' }], [tip()])), 'working')
+  })
+
+  test('runtime busy and errors map to the tip row through the alias', () => {
+    const active = parse([{ id: 'rt-3', session_key: 'root', status: 'idle' }], [tip()])
+    assert.equal(statusBucket(tip(), buildLive(active, new Set(), { 'rt-3': true })), 'working')
+    assert.equal(statusBucket(tip(), buildLive(active, new Set(['rt-3']), {})), 'errored')
+  })
+
+  test('a labelled item keyed to the root reaches its owner\'s tip row', () => {
+    assert.equal(bucket(tip(), parse([{ id: 'rt-4', session_key: 'root', status: 'waiting', profile: 'atlas' }], [tip()])), 'needs-input')
+  })
+
+  test('a lineage alias two owners share stays Status unavailable for both, never Unread', () => {
+    const rows = [tip(), tip('wren')]
+    const before = parse([{ id: 'rt-5', session_key: 'root', status: 'working' }], [tip()])
+    const after = parse([{ id: 'rt-5', session_key: 'root', status: 'working' }], rows)
+    assert.equal(bucket(rows[0], after), 'unknown')
+    assert.equal(bucket(rows[1], after), 'unknown')
+    assert.equal(nextUnseen(new Set(), before, after, null).size, 0)
+  })
+
+  test('identity stays owner-qualified: the tip key, not the alias', () => {
+    const active = parse([{ id: 'rt-6', session_key: 'root', status: 'waiting' }], [tip()])
+    assert.deepEqual([...active.waiting], [K('tip')])
   })
 })

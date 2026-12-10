@@ -48,5 +48,6 @@ test('interpolated strings include their arguments', () => {
     assert.match(bundle.needsYouCount(3), /3/, locale)
     assert.match(bundle.unavailable.asleep('Old cloud box'), /Old cloud box/, locale)
     assert.match(bundle.unavailable.unreachable('Studio laptop'), /Studio laptop/, locale)
+    assert.match(bundle.mainChat('Atlas'), /Atlas/, locale)
   }
 })

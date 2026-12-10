@@ -7,6 +7,7 @@ import {
   compareEntries,
   filterRows,
   groupRows,
+  isMainChat,
   isMessagingRow,
   listableRows,
   NEEDS_YOU,
@@ -258,5 +259,23 @@ describe('filterRows', () => {
 
   test('an empty bucket filter shows nothing', () => {
     assert.deepEqual(filterRows(sorted, [], false), [])
+  })
+})
+
+describe('agent main chats (Bot Chat)', () => {
+  test('a hidden chat titled exactly "Bot Chat" is listed; other hidden chats are not', () => {
+    const rows = [
+      row({ id: 'main', hidden: true, title: 'Bot Chat' }),
+      row({ id: 'user-hidden', hidden: true, title: 'Old notes' }),
+      row({ id: 'lookalike', hidden: true, title: 'Bot Chat 2' })
+    ]
+    assert.deepEqual(listableRows(rows).map(r => r.id), ['main'])
+    assert.equal(isMainChat(rows[0]), true)
+    assert.equal(isMainChat(rows[1]), false)
+    assert.equal(isMainChat(row({ title: 'Bot Chat', hidden: false })), true)
+  })
+
+  test('an empty main chat is still hidden like any empty draft', () => {
+    assert.deepEqual(listableRows([row({ id: 'main', hidden: true, title: 'Bot Chat', message_count: 0 })]), [])
   })
 })

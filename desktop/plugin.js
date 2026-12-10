@@ -202,15 +202,25 @@ export function groupRows(sorted, mode) {
 const NON_CHAT_SOURCES = new Set(['acp', 'cron', 'kanban', 'oneshot', 'subagent', 'tool'])
 
 /**
- * Rows worth listing: conversations only, not archived or hidden, first copy
- * of each id. Keeps the input order.
+ * An agent's main chat. Bot Mode keeps one per agent, stored hidden and titled
+ * exactly "Bot Chat" (core plugins/hermes-bots/canonical-chat.ts); core's Chats
+ * list never shows it, but a question asked there still needs you.
+ */
+const MAIN_CHAT_TITLE = 'Bot Chat'
+
+export const isMainChat = row => row.title === MAIN_CHAT_TITLE
+
+/**
+ * Rows worth listing: conversations only, not archived, not hidden (except
+ * agents' main chats), not empty drafts, first copy of each id. Keeps the
+ * input order.
  */
 export function listableRows(rows) {
   const seen = new Set()
 
   return rows.filter(row => {
     // message_count 0 = an empty draft; core's Chats list hides those too.
-    if (NON_CHAT_SOURCES.has(normalizeSource(row.source)) || row.archived || row.hidden || row.message_count === 0 || seen.has(row.id)) {
+    if (NON_CHAT_SOURCES.has(normalizeSource(row.source)) || row.archived || (row.hidden && !isMainChat(row)) || row.message_count === 0 || seen.has(row.id)) {
       return false
     }
 
@@ -764,6 +774,7 @@ const EN = {
   empty: 'No chats yet.',
   emptyFiltered: 'No chats match these filters.',
   untitled: 'Untitled chat',
+  mainChat: label => `${label} (main chat)`,
   unavailable: {
     asleep: label => `${label} is asleep, so its chats are not listed.`,
     unreachable: label => `${label} could not be reached, so its chats are not listed.`
@@ -808,6 +819,7 @@ const JA = {
   empty: 'チャットはまだありません。',
   emptyFiltered: 'この条件に合うチャットはありません。',
   untitled: '無題のチャット',
+  mainChat: label => `${label} (メインチャット)`,
   unavailable: {
     asleep: label => `${label} はスリープ中のため、そのチャットは表示されません。`,
     unreachable: label => `${label} に接続できないため、そのチャットは表示されません。`
@@ -997,7 +1009,7 @@ function Header({ prefs, store, needsYou, t }) {
 
 function Row({ entry, owner, projectName, showAgent, showProject, current, t }) {
   const { row, bucket } = entry
-  const title = row.title || row.preview || t('untitled')
+  const title = isMainChat(row) ? t('mainChat', owner?.label || row.profile) : row.title || row.preview || t('untitled')
   const meta = [showAgent ? owner?.label || row.profile : null, showProject ? projectName : null, isMessagingRow(row) ? row.source : null]
     .filter(Boolean)
     .join(' · ')

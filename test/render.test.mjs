@@ -175,3 +175,22 @@ describe('status filter menu', () => {
     dispose()
   })
 })
+
+describe('main chat rows', () => {
+  test('a main chat shows the agent name, not "Bot Chat"', () => {
+    const { pane, dispose } = setup()
+    queryState({
+      sessions: {
+        data: {
+          rows: [{ id: 'm', title: 'Bot Chat', hidden: true, message_count: 3, profile: 'atlas', connection_id: 'local', source: 'desktop', last_active: 5 }],
+          agents: OWNERS,
+          unavailable: []
+        }
+      }
+    })
+    const text = walk(pane.render())
+    assert.ok(text.includes('mainChat'))
+    assert.ok(!text.includes('Bot Chat'))
+    dispose()
+  })
+})

@@ -8,7 +8,7 @@ It is a community stopgap for the redesigned Chats sidebar feature request [Nous
 
 ## Status
 
-Pre-release. Not yet published to the plugin catalog. The plugin ships disabled (`defaultEnabled: false`): turn it on in Settings > Plugins.
+Beta. Not yet published to the plugin catalog; install it by hand as described in [Beta install](#beta-install). The plugin ships disabled (`defaultEnabled: false`): turn it on in Settings > Plugins.
 
 ## What it does
 
@@ -33,6 +33,28 @@ Pre-release. Not yet published to the plugin catalog. The plugin ships disabled 
 
 - The plugin talks only to Hermes gateways through SDK helpers. It makes no direct network calls, contacts no third-party service and sends no telemetry.
 - It stores its own preferences in plugin storage (`ctx.storage`): grouping and filter choice, collapsed groups, and up to 200 unseen chat keys (connection, agent and chat id).
+
+## Beta install
+
+The beta is a single file, `plugin.js`, attached to the [v0.1.0-beta release](https://github.com/chikaramike/hermes-session-status-sidebar/releases/tag/v0.1.0-beta). It needs Hermes Desktop 1.0.0 or newer.
+
+1. Download `plugin.js` from the release.
+2. Put it in `<HERMES_HOME>/desktop-plugins/session-status-sidebar/plugin.js`. Create the folder if it does not exist.
+   - macOS and Linux: `HERMES_HOME` defaults to `~/.hermes`, so the path is `~/.hermes/desktop-plugins/session-status-sidebar/plugin.js`.
+   - If you set `HERMES_HOME` yourself, use that folder instead.
+   - Hermes Webapp: the folder is on the machine that serves the Webapp, under that machine's `HERMES_HOME`.
+   - In Desktop, the folder button in Settings > Plugins opens the desktop plugins folder for you.
+3. Open the command palette (Cmd+K on macOS, Ctrl+K on Linux) and run "Reload desktop plugins".
+4. Turn on "Session Status Sidebar" in Settings > Plugins. A "Chat status" tab appears in the right sidebar.
+
+Known limits in the beta:
+
+- Live status (Needs input, Working) comes only from the agent open in the window. Other agents' chats show Status unavailable.
+- If two agents hold the same chat id (a copied or imported chat), those rows show Status unavailable.
+- Each agent's list reads up to 500 created chats, so very old chats beyond that are not listed.
+- It is a beta: expect rough edges, and check a chat itself before acting on a status.
+
+Feedback: open an issue with the [Beta feedback](https://github.com/chikaramike/hermes-session-status-sidebar/issues/new?template=beta-feedback.yml) form. Include your Hermes version, OS, and whether you use Desktop or the Webapp. Use made-up names in screenshots and remove chat content you do not want to share; this repository is public.
 
 ## Install, disable, roll back
 

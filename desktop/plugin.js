@@ -53,6 +53,32 @@ export function statusBucket(row, live) {
   return 'idle'
 }
 
+/** Latest activity in Unix seconds (`last_active`, else `started_at`, else 0). */
+export function activityTime(row) {
+  const value = Number(row.last_active ?? row.started_at ?? 0)
+
+  return Number.isFinite(value) ? value : 0
+}
+
+/** Most urgent first; equal rank by latest activity, then id for a stable order. */
+export function compareEntries(a, b) {
+  return a.rank - b.rank || activityTime(b.row) - activityTime(a.row) || String(a.row.id).localeCompare(String(b.row.id))
+}
+
+/**
+ * Global status sort across every agent and project.
+ * @returns {{ row: object, bucket: string, rank: number }[]} a new array; input rows are not changed.
+ */
+export function sortRows(rows, live) {
+  return rows
+    .map(row => {
+      const bucket = statusBucket(row, live)
+
+      return { row, bucket, rank: RANK[bucket] }
+    })
+    .sort(compareEntries)
+}
+
 // ---------------------------------------------------------------------------
 // Plugin entry
 // ---------------------------------------------------------------------------

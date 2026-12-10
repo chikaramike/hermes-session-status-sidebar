@@ -277,3 +277,11 @@ describe('needs-you count badge', () => {
     assert.match(source, /count === 1 \? '1 chat needs you\./)
   })
 })
+
+describe('working colors', () => {
+  test('the Working label uses the same accent as the spinner', async () => {
+    const source = (await import('node:fs')).readFileSync(new URL('../desktop/plugin.js', import.meta.url), 'utf8')
+    assert.match(source, /\.sss-spin\{color:var\(--ui-accent\)/)
+    assert.match(source, /\.sss-row\[data-bucket=working\] \.sss-row-status\{color:var\(--ui-accent\)\}/)
+  })
+})

@@ -1323,8 +1323,9 @@ const CSS = `
 .sss-row-title{color:var(--ui-text-primary)}
 .sss-row-meta{font-size:11px;color:var(--ui-text-quaternary)}
 .sss-count{cursor:pointer;border:0}
-.sss-spin{color:var(--ui-accent);font-size:0.75rem}
+.sss-spin{color:var(--ui-accent);font-size:0.875rem}
 .sss-row-status{flex-shrink:0;font-size:11px;color:var(--ui-text-tertiary)}
+.sss-row[data-bucket=working] .sss-row-status{color:var(--ui-accent)}
 .sss-row[data-bucket=needs-input] .sss-row-status,.sss-row[data-bucket=errored] .sss-row-status{color:var(--ui-text-primary);font-weight:600}
 .sss-footer{display:flex;flex-direction:column;gap:2px;padding:6px 8px;border-top:1px solid var(--ui-stroke-secondary);font-size:11px;color:var(--ui-text-quaternary)}
 `

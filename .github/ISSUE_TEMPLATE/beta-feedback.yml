@@ -1,0 +1,46 @@
+name: Beta feedback
+description: Report a problem or share feedback on the Session Status Sidebar beta.
+title: "[beta] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing the beta. This repository is public: use made-up agent, project and chat names, and remove hostnames, paths and chat content you do not want to share.
+  - type: input
+    id: hermes-version
+    attributes:
+      label: Hermes version
+      description: The Hermes Desktop or Webapp version, for example 1.0.0.
+      placeholder: "1.0.0"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: "macOS 15, Ubuntu 24.04, ..."
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Desktop or Webapp
+      options:
+        - Hermes Desktop app
+        - Hermes Webapp in a browser
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what you saw instead. For a wrong status, give the status the plugin showed and the status the core Chats sidebar showed.
+    validations:
+      required: true
+  - type: textarea
+    id: screenshot
+    attributes:
+      label: Screenshot (optional)
+      description: Drag an image here. Blur or crop names and chat content first.
+    validations:
+      required: false

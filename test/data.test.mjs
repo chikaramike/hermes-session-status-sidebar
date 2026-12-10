@@ -146,3 +146,39 @@ describe('collectSessions live routes', () => {
     assert.equal(agents[agentKey('local', 'atlas')].route, null, 'chat listing still uses the local null route')
   })
 })
+
+describe('agents main chats from profiles.list', () => {
+  // The real /api/profiles/sessions never returns hidden rows (s.hidden = 0),
+  // so main chats come only from profiles.list canonical_session.
+  const NOW = 1765400000
+  const profilesList = {
+    profiles: [
+      { name: 'atlas', canonical_session: { id: 'bc-root', resolved_id: 'bc-tip', title: 'Bot Chat', preview: 'hi', started_at: NOW - 900, last_active: NOW - 30, message_count: 12 } },
+      { name: 'juniper', canonical_session: null },
+      { name: 'ghost', canonical_session: { id: 'g', resolved_id: 'g', title: 'Bot Chat', last_active: NOW - 30, message_count: 2 } }
+    ]
+  }
+
+  test('adds one hidden Bot Chat row per local agent, keyed by the live tip id', async () => {
+    const api = fakeApi({ agents: [LOCAL, LOCAL_2, REMOTE], pages: { 'local:atlas': [{ id: 'a1' }] } })
+    const asked = []
+    api.request = async (method, params) => (asked.push([method, params]), method === 'profiles.list' ? profilesList : {})
+    const { rows } = await collectSessions(api, NOW)
+    const main = rows.find(r => r.id === 'bc-tip')
+    assert.deepEqual(asked, [['profiles.list', { include_sessions: true }]])
+    assert.equal(main.title, 'Bot Chat')
+    assert.equal(main.hidden, true)
+    assert.equal(main.profile, 'atlas')
+    assert.equal(main.connection_id, 'local')
+    assert.equal(main.backend_profile, 'atlas')
+    assert.equal(main.message_count, 12)
+    assert.equal(main.is_active, true)
+    assert.equal(rows.some(r => r.profile === 'ghost'), false, 'profiles not on the roster are skipped')
+  })
+
+  test('profiles.list failing leaves the normal list intact', async () => {
+    const api = fakeApi({ agents: [LOCAL], pages: { 'local:atlas': [{ id: 'a1' }] } })
+    api.request = async () => { throw new Error('nope') }
+    assert.deepEqual((await collectSessions(api, NOW)).rows.map(r => r.id), ['a1'])
+  })
+})

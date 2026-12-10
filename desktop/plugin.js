@@ -305,7 +305,7 @@ export function liveRouteFor(agent, routes) {
  * agent.
  * @returns {Promise<{ rows: object[], agents: Record<string, object>, unavailable: object[] }>}
  */
-export async function collectSessions(api) {
+export async function collectSessions(api, now = Date.now() / 1000) {
   const roster = await api.agents()
   const agents = Array.isArray(roster) ? roster : Array.isArray(roster?.agents) ? roster.agents : []
   let routes = []
@@ -375,7 +375,64 @@ export async function collectSessions(api) {
     }
   }
 
+  for (const row of await collectMainChats(api, owners, rows, now)) {
+    rows.push(row)
+  }
+
   return { rows, agents: owners, unavailable }
+}
+
+/**
+ * Agents' main chats. The stored-session list never returns hidden rows, so
+ * read each local profile's `canonical_session` from the active gateway's
+ * `profiles.list` (one call; it reads every profile's store without dialing
+ * their backends; core's roster polls it too). Rows use the live tip id.
+ */
+async function collectMainChats(api, owners, rows, now) {
+  if (typeof api.request !== 'function') {
+    return []
+  }
+
+  let result
+
+  try {
+    result = await api.request('profiles.list', { include_sessions: true })
+  } catch {
+    return []
+  }
+
+  const seen = new Set(rows.map(row => row.id))
+  const out = []
+
+  for (const profile of Array.isArray(result?.profiles) ? result.profiles : []) {
+    const main = profile?.canonical_session
+    const owner = Object.values(owners).find(item => item.connectionId === 'local' && item.backendProfile === profile?.name)
+    const id = main && (main.resolved_id || main.id)
+
+    if (!owner || !id || seen.has(id)) {
+      continue
+    }
+
+    const lastActive = Number(main.last_active || main.started_at || 0)
+
+    out.push({
+      id,
+      // A compressed lineage's tip can carry another title; the row is still the main chat.
+      title: MAIN_CHAT_TITLE,
+      preview: main.preview || '',
+      hidden: true,
+      source: 'desktop',
+      started_at: main.started_at,
+      last_active: lastActive,
+      message_count: Number(main.message_count || 0),
+      is_active: now - lastActive < 300,
+      connection_id: 'local',
+      profile: owner.profile,
+      backend_profile: owner.backendProfile
+    })
+  }
+
+  return out
 }
 
 /**

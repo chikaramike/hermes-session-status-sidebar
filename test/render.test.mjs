@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { afterEach, describe, test } from 'node:test'
 
-import plugin, { buildLive, buildView, openOptions, sortRows } from '../desktop/plugin.js'
+import plugin, { buildLive, buildView, formatModelName, openOptions, sortRows } from '../desktop/plugin.js'
 
 const FIXTURE = JSON.parse(readFileSync(new URL('./fixtures/sessions.json', import.meta.url), 'utf8'))
 const LISTED = FIXTURE.filter(r => r.message_count !== 0)
@@ -374,6 +374,64 @@ describe('row dot follows the status label', () => {
     const labels = rowText.filter(item => /^status\.[a-z-]+$/.test(item)).map(item => `dot:${item.slice(7)}`)
     assert.deepEqual(dots, labels, 'each row dot matches its label')
     assert.deepEqual([...new Set(dots)].sort(), ['dot:idle', 'dot:needs-input', 'dot:unknown', 'dot:unread'])
+    dispose()
+  })
+})
+
+describe('session model in Sessions tab', () => {
+  test('formatModelName formats common model ids into short display names', () => {
+    assert.equal(formatModelName('gemini-4-neon'), 'Gemini 4 Neon')
+    assert.equal(formatModelName('google/gemini-2.5-pro'), 'Gemini 2.5 Pro')
+    assert.equal(formatModelName('anthropic/claude-sonnet-4-6'), 'Claude Sonnet 4.6')
+    assert.equal(formatModelName('claude-opus-4-6-20260101'), 'Claude Opus 4.6')
+    assert.equal(formatModelName('openai/gpt-5.4'), 'GPT 5.4')
+    assert.equal(formatModelName('openai/gpt-4o-mini'), 'GPT 4o Mini')
+    assert.equal(formatModelName('Gemini 4 Neon'), 'Gemini 4 Neon')
+    assert.equal(formatModelName(''), null)
+    assert.equal(formatModelName(null), null)
+  })
+
+  test('Sessions tab shows the model next to the agent; Agents and Projects tabs omit it', () => {
+    const { pane, store, dispose } = setup()
+    const owners = {
+      ...OWNERS,
+      'agent:local:atlas': { ...OWNERS['agent:local:atlas'], model: 'openai/gpt-5.4' }
+    }
+    const rows = [
+      { id: 'live-override', title: 'Live chat', message_count: 2, profile: 'atlas', connection_id: 'local', project_id: 'p1', source: 'desktop', model: 'anthropic/claude-sonnet-4-6', last_active: 30 },
+      { id: 'stored-only', title: 'Stored chat', message_count: 2, profile: 'atlas', connection_id: 'local', project_id: null, source: 'desktop', model: 'google/gemini-4-neon', last_active: 20 },
+      { id: 'owner-fallback', title: 'Fallback chat', message_count: 2, profile: 'atlas', connection_id: 'local', project_id: null, source: 'desktop', last_active: 10 }
+    ]
+    queryState({
+      sessions: { data: { rows, agents: owners, unavailable: [] } },
+      live: {
+        data: {
+          byRuntime: {},
+          models: { 'local\natlas\nlive-override': 'gemini-4-neon' },
+          waiting: new Set(),
+          working: new Set(['local\natlas\nlive-override']),
+          covered: new Set(['agent:local:atlas']),
+          failed: new Map(),
+          ambiguous: new Set()
+        }
+      },
+      projects: { data: { p1: 'Tide' } }
+    })
+
+    store.setPrefs({ mode: 'sessions' })
+    const sessionsText = walk(pane.render())
+    assert.ok(sessionsText.includes('Atlas · Gemini 4 Neon · Tide'), 'live model overrides stored model next to agent')
+    assert.ok(sessionsText.includes('Atlas · Gemini 4 Neon'), 'stored model shown next to agent')
+    assert.ok(sessionsText.includes('Atlas · GPT 5.4'), 'owner model fallback shown when row has no model')
+
+    store.setPrefs({ mode: 'agents' })
+    const agentsText = walk(pane.render())
+    assert.ok(!agentsText.some(item => item.includes('Gemini 4 Neon') || item.includes('GPT 5.4')), 'Agents tab omits model')
+
+    store.setPrefs({ mode: 'projects' })
+    const projectsText = walk(pane.render())
+    assert.ok(!projectsText.some(item => item.includes('Gemini 4 Neon') || item.includes('GPT 5.4')), 'Projects tab omits model')
+
     dispose()
   })
 })

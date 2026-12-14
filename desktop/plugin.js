@@ -405,6 +405,7 @@ export async function collectSessions(api, now = Date.now() / 1000) {
       label: agent.profileMetadata?.display_name || agent.handle || agent.profile,
       profile: agent.profile,
       backendProfile,
+      model: agent.model || agent.profileMetadata?.model || null,
       route,
       liveRoute: liveRouteFor(agent, routes),
       // A missing kind is unknown, never 'remote': an unknown ssh or cloud entry must never be polled.
@@ -585,6 +586,7 @@ export function openGatewayOwner(owners, connectionId, profile) {
 
 const emptyLive = () => ({
   byRuntime: {},
+  models: {},
   waiting: new Set(),
   working: new Set(),
   covered: new Set(),
@@ -711,9 +713,14 @@ export function parseActiveList(result, owner, options) {
     }
 
     const keys = keysFor(target, stored)
+    const model = typeof item.model === 'string' && item.model.trim() ? item.model.trim() : null
     live.byRuntime[item.id] = keys[0]
 
     for (const key of keys) {
+      if (model) {
+        live.models[key] = model
+      }
+
       if (item.status === 'waiting') {
         live.waiting.add(key)
       } else if (item.status === 'working' || item.status === 'starting') {
@@ -877,6 +884,7 @@ export async function collectAllLive(api, openOwner, options) {
 
   for (const part of parts) {
     Object.assign(merged.byRuntime, part.byRuntime)
+    Object.assign(merged.models, part.models)
 
     for (const name of ['waiting', 'working', 'covered', 'ambiguous']) {
       for (const value of part[name]) {
@@ -945,6 +953,12 @@ export function mergeOwnerLive(existing, ownerKey, ownerLive) {
       }
     }
 
+    for (const [key, model] of Object.entries(existing.models || {})) {
+      if (ownerOfKey(key) !== ownerKey) {
+        merged.models[key] = model
+      }
+    }
+
     for (const name of ['waiting', 'working', 'ambiguous']) {
       for (const key of existing[name] || []) {
         if (ownerOfKey(key) !== ownerKey) {
@@ -968,6 +982,7 @@ export function mergeOwnerLive(existing, ownerKey, ownerLive) {
 
   if (ownerLive) {
     Object.assign(merged.byRuntime, ownerLive.byRuntime)
+    Object.assign(merged.models, ownerLive.models)
 
     for (const name of ['waiting', 'working', 'covered', 'ambiguous']) {
       for (const value of ownerLive[name] || []) {
@@ -984,6 +999,7 @@ export function mergeOwnerLive(existing, ownerKey, ownerLive) {
     for (const key of merged.ambiguous) {
       merged.working.delete(key)
       merged.waiting.delete(key)
+      delete merged.models[key]
     }
   }
 
@@ -1988,10 +2004,48 @@ function Row(props) {
   })
 }
 
-function RowBody({ entry, owner, projectName, showAgent, showProject, current, t, ...rest }) {
+const MODEL_ACRONYMS = new Set(['gpt', 'glm', 'llm', 'vl', 'r1', 'o1', 'o3', 'o4'])
+
+/**
+ * Short display label for a model id (for example `google/gemini-4-neon` ->
+ * `Gemini 4 Neon`, `anthropic/claude-sonnet-4-6` -> `Claude Sonnet 4.6`,
+ * `openai/gpt-5.4` -> `GPT 5.4`). Strips provider prefixes and trailing
+ * YYYYMMDD date stamps; already-formatted labels keep their casing.
+ */
+export function formatModelName(raw) {
+  const text = String(raw || '').trim()
+
+  if (!text) {
+    return null
+  }
+
+  const base = text.includes('/') ? text.slice(text.lastIndexOf('/') + 1) : text
+  const trimmed = base.replace(/-\d{8}$/, '')
+  const dotted = trimmed.replace(/(^|[-_\s])(\d+)-(\d+)(?=$|[-_\s])/g, '$1$2.$3')
+
+  return dotted
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map(token => {
+      const lower = token.toLowerCase()
+
+      if (MODEL_ACRONYMS.has(lower)) {
+        return token.toUpperCase()
+      }
+
+      if (/[A-Z]/.test(token)) {
+        return token
+      }
+
+      return token[0].toUpperCase() + token.slice(1)
+    })
+    .join(' ')
+}
+
+function RowBody({ entry, owner, model, projectName, showAgent, showProject, current, t, ...rest }) {
   const { row, bucket } = entry
   const title = isMainChat(row) ? t('mainChat', owner?.label || row.profile) : row.title || row.preview || t('untitled')
-  const meta = [showAgent ? owner?.label || row.profile : null, showProject ? projectName : null, isMessagingRow(row) ? row.source : null]
+  const meta = [showAgent ? owner?.label || row.profile : null, model, showProject ? projectName : null, isMessagingRow(row) ? row.source : null]
     .filter(Boolean)
     .join(' · ')
 
@@ -2021,22 +2075,26 @@ function RowBody({ entry, owner, projectName, showAgent, showProject, current, t
   })
 }
 
-function Group({ group, mode, owners, projectNames, collapsed, store, currentKey, t }) {
-  const rows = group.entries.map(entry =>
-    jsx(
+function Group({ group, mode, owners, projectNames, liveModels, collapsed, store, currentKey, t }) {
+  const rows = group.entries.map(entry => {
+    const key = rowKey(entry.row)
+    const owner = owners[agentKey(entry.row.connection_id, entry.row.profile)]
+
+    return jsx(
       Row,
       {
         entry,
-        owner: owners[agentKey(entry.row.connection_id, entry.row.profile)],
+        owner,
+        model: mode === 'sessions' ? formatModelName(liveModels?.[key] || entry.row.model || owner?.model) : null,
         projectName: projectNames[entry.row.project_id] || null,
         showAgent: mode !== 'agents' || group.kind === 'messaging',
         showProject: mode !== 'projects' || group.kind === 'messaging',
-        current: currentKey === rowKey(entry.row),
+        current: currentKey === key,
         t
       },
-      rowKey(entry.row)
+      key
     )
-  )
+  })
 
   if (mode === 'sessions') {
     return jsx('div', { className: 'sss-group', children: rows })
@@ -2099,7 +2157,7 @@ function Panel({ store }) {
     body = jsx('div', { className: 'sss-note', children: t('emptyFiltered') })
   } else {
     body = view.groups.map(group =>
-      jsx(Group, { group, mode: prefs.mode, owners, projectNames, collapsed, store, currentKey, t }, group.key)
+      jsx(Group, { group, mode: prefs.mode, owners, projectNames, liveModels: live.data?.models, collapsed, store, currentKey, t }, group.key)
     )
   }
 

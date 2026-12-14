@@ -5,17 +5,22 @@ import { describe, test } from 'node:test'
 
 import plugin, {
   buildLive,
+  collectOwnerLive,
   createListRefresher,
+  hasNewVisibleRows,
   LIST_REFRESH_MS,
   listHolds,
   listOwnerFor,
   mayRefreshOwnerList,
+  mergeOwnerLive,
   patchOwnerRows,
   refreshOwnerList,
+  scopedKey,
   statusBucket
 } from '../desktop/plugin.js'
 
 const SESSIONS_KEY = ['session-status-sidebar', 'sessions']
+const LIVE_KEY = ['session-status-sidebar', 'live']
 const owner = (connectionId, profile, kind, extra = {}) => ({
   key: `agent:${connectionId}:${profile}`,
   connectionId,
@@ -24,6 +29,7 @@ const owner = (connectionId, profile, kind, extra = {}) => ({
   kind,
   listed: true,
   route: { connectionId, profile, mode: kind === 'local' ? 'local' : 'remote', targetProfile: profile },
+  liveRoute: { connectionId, profile, mode: kind === 'local' ? 'local' : 'remote', targetProfile: profile },
   ...extra
 })
 const ATLAS = owner('local', 'atlas', 'local')
@@ -258,5 +264,204 @@ describe('wiring in register()', () => {
       Object.assign(host, saved)
       queryClient.setQueryData(SESSIONS_KEY, savedData)
     }
+  })
+
+  test('a new chat gets live Working status before the row lands, and tool events do not starve live refreshes', async () => {
+    const { host, queryClient } = await import('@hermes/plugin-sdk')
+    const saved = { ...host }
+    const savedSessions = queryClient.getQueryData(SESSIONS_KEY)
+    const savedLive = queryClient.getQueryData(LIVE_KEY)
+    const timers = []
+    const storage = new Map()
+    const ctx = {
+      i18n: { register: () => undefined, t: key => key },
+      storage: { get: key => storage.get(key), set: (key, value) => storage.set(key, value) },
+      onDispose: () => undefined,
+      onEvent: (_type, listener) => (ctx.listener = listener),
+      register: () => undefined,
+      setTimeout: (fn, ms) => {
+        const item = { fn, ms, cancelled: false }
+        timers.push(item)
+        return () => (item.cancelled = true)
+      }
+    }
+    Object.assign(host, {
+      state: { ...host.state, profile: { get: () => 'atlas' }, connectionId: { get: () => 'local' } },
+      listPersistedSessions: async () => ({ sessions: [{ id: 'new-chat', message_count: 1, source: 'desktop' }] }),
+      request: async method => {
+        if (method === 'session.active_list') {
+          return { sessions: [{ id: 'rt-new', session_key: 'new-chat', status: 'working' }] }
+        }
+        return {}
+      }
+    })
+    queryClient.setQueryData(SESSIONS_KEY, { rows: [], agents: { [ATLAS.key]: { ...ATLAS } }, unavailable: [] })
+    queryClient.setQueryData(LIVE_KEY, {
+      byRuntime: {},
+      waiting: new Set(),
+      working: new Set(),
+      covered: new Set([ATLAS.key]),
+      failed: new Map(),
+      ambiguous: new Set()
+    })
+
+    try {
+      plugin.register(ctx)
+      ctx.listener({ type: 'message.start', session_id: 'rt-new' })
+      // Burst of tool events must coalesce into the first live timer without cancelling it.
+      for (let i = 0; i < 5; i++) ctx.listener({ type: 'tool.start', session_id: 'rt-new' })
+      const liveTimers = timers.filter(item => item.ms === 300)
+      assert.equal(liveTimers.length, 1, 'live timer is not cancelled and rescheduled on every event')
+      assert.equal(liveTimers[0].cancelled, false)
+
+      const listTimer = timers.find(item => !item.cancelled && item.ms === LIST_REFRESH_MS)
+      await listTimer.fn()
+      await new Promise(resolve => setImmediate(resolve))
+
+      const sessions = queryClient.getQueryData(SESSIONS_KEY)
+      const active = queryClient.getQueryData(LIVE_KEY)
+      const newRow = sessions.rows.find(r => r.id === 'new-chat')
+      assert.ok(newRow, 'new row is in the list')
+      assert.equal(statusBucket(newRow, buildLive(active, new Set(), {}, new Set())), 'working')
+    } finally {
+      Object.assign(host, saved)
+      queryClient.setQueryData(SESSIONS_KEY, savedSessions)
+      queryClient.setQueryData(LIVE_KEY, savedLive)
+    }
+  })
+})
+
+describe('new-chat live sync', () => {
+  test('hasNewVisibleRows detects brand-new chats and drafts gaining their first message', () => {
+    const empty = { rows: [] }
+    const draft = { rows: [row('c1', ATLAS, { message_count: 0 })] }
+    const visible = { rows: [row('c1', ATLAS, { message_count: 1 })] }
+    const updated = { rows: [row('c1', ATLAS, { message_count: 2 })] }
+    const withNewDraft = { rows: [row('c1', ATLAS, { message_count: 1 }), row('c2', ATLAS, { message_count: 0 })] }
+
+    assert.equal(hasNewVisibleRows(empty, visible), true, 'brand-new visible row')
+    assert.equal(hasNewVisibleRows(draft, visible), true, 'draft became visible')
+    assert.equal(hasNewVisibleRows(visible, updated), false, 'existing row updated')
+    assert.equal(hasNewVisibleRows(visible, withNewDraft), false, 'empty draft stays hidden')
+  })
+
+  test('collectOwnerLive respects transport and eligibility rules without socket holds', async () => {
+    const asked = []
+    const api = {
+      request: async method => {
+        asked.push(['open', method])
+        return { sessions: [{ id: 'rt-a', session_key: 'a1', status: 'working' }] }
+      },
+      requestProfile: async (route, method) => {
+        asked.push(['profile', route.profile, method])
+        return { sessions: [{ id: 'rt-w', session_key: 'w1', status: 'working' }] }
+      },
+      retainProfileSocket: () => assert.fail('one-shot read must not retain a socket')
+    }
+    const rows = [row('a1', ATLAS), row('w1', HARBOR), row('f1', FERN), row('s1', SSH)]
+
+    const openLive = await collectOwnerLive(api, ATLAS, ATLAS, { owners: OWNERS, rows })
+    assert.equal(openLive.working.has(scopedKey('local', 'atlas', 'a1')), true)
+
+    const remoteLive = await collectOwnerLive(api, HARBOR, ATLAS, { owners: OWNERS, rows })
+    assert.equal(remoteLive.working.has(scopedKey('harbor', 'wren', 'w1')), true)
+
+    assert.equal(await collectOwnerLive(api, FERN, ATLAS, { owners: OWNERS, rows, readLocal: false }), null, 'local other off by default')
+    assert.equal(await collectOwnerLive(api, SSH, ATLAS, { owners: OWNERS, rows, readLocal: true }), null, 'ssh never asked')
+    assert.equal(await collectOwnerLive(api, owner('c', 'x', 'cloud'), ATLAS, { owners: OWNERS, rows, readLocal: true }), null, 'cloud never asked')
+
+    const localOptIn = await collectOwnerLive(api, FERN, ATLAS, { owners: OWNERS, rows, readLocal: true })
+    assert.equal(localOptIn.covered.has(FERN.key), true)
+
+    assert.deepEqual(asked, [
+      ['open', 'session.active_list'],
+      ['profile', 'wren', 'session.active_list'],
+      ['profile', 'fern', 'session.active_list']
+    ])
+  })
+
+  test('mergeOwnerLive replaces only the refreshed owner and keeps every other owner intact', () => {
+    const existing = {
+      byRuntime: { 'rt-a': scopedKey('local', 'atlas', 'a1'), 'rt-w': scopedKey('harbor', 'wren', 'w1') },
+      waiting: new Set([scopedKey('harbor', 'wren', 'w1')]),
+      working: new Set([scopedKey('local', 'atlas', 'a1')]),
+      covered: new Set([ATLAS.key, HARBOR.key]),
+      failed: new Map(),
+      ambiguous: new Set()
+    }
+    const ownerLive = {
+      byRuntime: { 'rt-a2': scopedKey('local', 'atlas', 'a2') },
+      waiting: new Set(),
+      working: new Set([scopedKey('local', 'atlas', 'a2')]),
+      covered: new Set([ATLAS.key]),
+      failed: new Map(),
+      ambiguous: new Set()
+    }
+
+    const merged = mergeOwnerLive(existing, ATLAS.key, ownerLive)
+    assert.deepEqual([...merged.working], [scopedKey('local', 'atlas', 'a2')])
+    assert.deepEqual([...merged.waiting], [scopedKey('harbor', 'wren', 'w1')])
+    assert.deepEqual([...merged.covered].sort(), [ATLAS.key, HARBOR.key].sort())
+    assert.deepEqual(merged.byRuntime, { 'rt-w': scopedKey('harbor', 'wren', 'w1'), 'rt-a2': scopedKey('local', 'atlas', 'a2') })
+
+    // A failed read drops only that owner from covered and records the failure.
+    const failedRead = {
+      byRuntime: {},
+      waiting: new Set(),
+      working: new Set(),
+      covered: new Set(),
+      failed: new Map([[ATLAS.key, 'timeout']]),
+      ambiguous: new Set()
+    }
+    const afterFailure = mergeOwnerLive(merged, ATLAS.key, failedRead)
+    assert.equal(afterFailure.covered.has(ATLAS.key), false)
+    assert.equal(afterFailure.covered.has(HARBOR.key), true)
+    assert.equal(afterFailure.failed.get(ATLAS.key), 'timeout')
+    assert.equal(afterFailure.working.size, 0)
+  })
+
+  test('refreshOwnerList with syncLive updates LIVE_KEY before SESSIONS_KEY and preserves concurrent patches', async () => {
+    const order = []
+    const cache = new Map([
+      [JSON.stringify(SESSIONS_KEY), { rows: [row('a1', ATLAS)], agents: OWNERS, unavailable: [] }],
+      [
+        JSON.stringify(LIVE_KEY),
+        { byRuntime: {}, waiting: new Set(), working: new Set(), covered: new Set([ATLAS.key]), failed: new Map(), ambiguous: new Set() }
+      ]
+    ])
+    const client = {
+      getQueryData: key => cache.get(JSON.stringify(key)),
+      setQueryData: (key, value) => {
+        order.push(key[1])
+        cache.set(JSON.stringify(key), value)
+      }
+    }
+    const api = {
+      listPersistedSessions: async () => ({ sessions: [{ id: 'a1', message_count: 2 }, { id: 'a-new', message_count: 1 }] }),
+      request: async () => {
+        // Simulate another agent patching SESSIONS_KEY while the live read is in flight.
+        const current = cache.get(JSON.stringify(SESSIONS_KEY))
+        cache.set(JSON.stringify(SESSIONS_KEY), { ...current, rows: [...current.rows, row('w-concurrent', HARBOR)] })
+        return { sessions: [{ id: 'rt-new', session_key: 'a-new', status: 'working' }] }
+      }
+    }
+
+    const ok = await refreshOwnerList(api, client, ATLAS.key, { syncLive: true, openOwner: () => ATLAS })
+    assert.equal(ok, true)
+    assert.deepEqual(order, ['live', 'sessions'], 'live cache updates before the new row is published')
+
+    const sessions = client.getQueryData(SESSIONS_KEY)
+    const active = client.getQueryData(LIVE_KEY)
+    assert.deepEqual(sessions.rows.map(r => r.id).sort(), ['a-new', 'a1', 'w-concurrent'])
+    assert.equal(statusBucket(sessions.rows.find(r => r.id === 'a-new'), buildLive(active, new Set(), {}, new Set())), 'working')
+  })
+
+  test('refreshOwnerList with syncLive skips live read when no new visible row appeared', async () => {
+    const client = cacheClient({ rows: [row('a1', ATLAS, { message_count: 1 })], agents: OWNERS, unavailable: [] })
+    const api = {
+      listPersistedSessions: async () => ({ sessions: [{ id: 'a1', message_count: 2 }] }),
+      request: async () => assert.fail('live read not needed when no new row appeared')
+    }
+    assert.equal(await refreshOwnerList(api, client, ATLAS.key, { syncLive: true, openOwner: () => ATLAS }), true)
   })
 })

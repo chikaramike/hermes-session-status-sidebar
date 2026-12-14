@@ -893,6 +893,104 @@ export async function collectAllLive(api, openOwner, options) {
 }
 
 /**
+ * Live status for one owner alone, using the same transport and eligibility
+ * rules as `collectAllLive`: the open owner through `host.request`, a
+ * `remoteLiveOwners` owner through `host.requestProfile`, and null (not asked)
+ * for any other owner (ssh, cloud, unknown, or local with readLocal off).
+ * Never takes socket holds (one-shot read).
+ */
+export async function collectOwnerLive(api, owner, openOwner, options) {
+  if (!owner) {
+    return null
+  }
+
+  const owners = options?.owners ?? {}
+  const rows = Array.isArray(options?.rows) ? options.rows : []
+
+  if (openOwner && owner.key === openOwner.key) {
+    return collectLive(api, owner, { owners, rows })
+  }
+
+  const allowed =
+    typeof api.requestProfile === 'function' &&
+    remoteLiveOwners(owners, openOwner, { readLocal: options?.readLocal === true }).some(item => item.key === owner.key)
+
+  if (!allowed) {
+    return null
+  }
+
+  const own = { owners: { [owner.key]: owner }, rows: rows.filter(row => agentKey(row.connection_id || 'local', row.profile) === owner.key) }
+
+  try {
+    return parseActiveList(await api.requestProfile(owner.liveRoute, 'session.active_list', {}, LIVE_REMOTE_TIMEOUT_MS), owner, own)
+  } catch (error) {
+    const live = emptyLive()
+    live.failed.set(owner.key, errorText(error))
+
+    return live
+  }
+}
+
+/**
+ * Replace one owner's live slice inside the cached live state, keeping every
+ * other owner's coverage, statuses and runtime mappings intact.
+ */
+export function mergeOwnerLive(existing, ownerKey, ownerLive) {
+  const merged = emptyLive()
+
+  if (existing) {
+    for (const [runtimeId, key] of Object.entries(existing.byRuntime || {})) {
+      if (ownerOfKey(key) !== ownerKey) {
+        merged.byRuntime[runtimeId] = key
+      }
+    }
+
+    for (const name of ['waiting', 'working', 'ambiguous']) {
+      for (const key of existing[name] || []) {
+        if (ownerOfKey(key) !== ownerKey) {
+          merged[name].add(key)
+        }
+      }
+    }
+
+    for (const key of existing.covered || []) {
+      if (key !== ownerKey) {
+        merged.covered.add(key)
+      }
+    }
+
+    for (const [key, value] of existing.failed || []) {
+      if (key !== ownerKey) {
+        merged.failed.set(key, value)
+      }
+    }
+  }
+
+  if (ownerLive) {
+    Object.assign(merged.byRuntime, ownerLive.byRuntime)
+
+    for (const name of ['waiting', 'working', 'covered', 'ambiguous']) {
+      for (const value of ownerLive[name] || []) {
+        merged[name].add(value)
+      }
+    }
+
+    for (const [key, value] of ownerLive.failed || []) {
+      merged.failed.set(key, value)
+    }
+
+    // If an item became ambiguous on this read, clear any stale working/waiting
+    // entries for those keys carried over from before.
+    for (const key of merged.ambiguous) {
+      merged.working.delete(key)
+      merged.waiting.delete(key)
+    }
+  }
+
+  return merged
+}
+
+/**
  * Which owner a gateway event names. An event tagged with `profile` (and
  * `connectionId`, when present) is matched to that owner among `owners` on
  * the open connection; no match means the event is ignored (null). An
@@ -1132,6 +1230,13 @@ export function patchOwnerRows(data, owner, sessions) {
   const mains = (data.rows ?? []).filter(row => mine(row) && row.hidden === true && !ids.has(row.id))
 
   return { ...data, rows: [...(data.rows ?? []).filter(row => !mine(row)), ...fresh, ...mains] }
+}
+
+/** Whether `after` introduces any visible chat row that `before` did not list. */
+export function hasNewVisibleRows(before, after) {
+  const seen = new Set(listableRows(before?.rows ?? []).map(rowKey))
+
+  return listableRows(after?.rows ?? []).some(row => !seen.has(rowKey(row)))
 }
 
 /**
@@ -1571,10 +1676,13 @@ const currentKeyFor = data => focusKey(data?.agents ?? {}, atomValue('focusedSes
 /**
  * Re-read one owner's chat list (the same route and request as the full
  * sweep) and patch it into the cached list. Any failure, a degraded page, or
- * a cache without that owner leaves the cache untouched. Returns whether it
- * patched.
+ * a cache without that owner leaves the cache untouched. When `syncLive` is
+ * on and the page introduces a newly visible chat, read that owner's live
+ * status against the patched rows and update the live cache before publishing
+ * the row, so a working new chat renders Working (spinning) on its first frame
+ * instead of flashing Idle until the next poll. Returns whether it patched.
  */
-export async function refreshOwnerList(api, client, ownerKey) {
+export async function refreshOwnerList(api, client, ownerKey, options) {
   const owner = client.getQueryData(SESSIONS_KEY)?.agents?.[ownerKey]
 
   if (!owner || typeof api.listPersistedSessions !== 'function') {
@@ -1600,7 +1708,33 @@ export async function refreshOwnerList(api, client, ownerKey) {
     return false
   }
 
-  client.setQueryData(SESSIONS_KEY, patchOwnerRows(latest, current, page.sessions))
+  let patched = patchOwnerRows(latest, current, page.sessions)
+
+  if (options?.syncLive && hasNewVisibleRows(latest, patched)) {
+    const openOwner = typeof options.openOwner === 'function' ? options.openOwner(patched) : null
+    const ownerLive = await collectOwnerLive(api, current, openOwner, {
+      owners: patched.agents,
+      rows: patched.rows,
+      readLocal: options.readLocal === true
+    })
+
+    const fresh = client.getQueryData(SESSIONS_KEY)
+    const freshOwner = fresh?.agents?.[ownerKey]
+
+    if (!freshOwner) {
+      return false
+    }
+
+    patched = patchOwnerRows(fresh, freshOwner, page.sessions)
+
+    if (ownerLive) {
+      const merged = mergeOwnerLive(client.getQueryData(LIVE_KEY), freshOwner.key, ownerLive)
+      options.observeLive?.(merged, patched)
+      client.setQueryData(LIVE_KEY, merged)
+    }
+  }
+
+  client.setQueryData(SESSIONS_KEY, patched)
 
   return true
 }
@@ -1610,8 +1744,23 @@ export function listHolds(data, storedId) {
   return (data?.rows ?? []).some(row => rowAliases(row).has(storedId))
 }
 
-function useSessions() {
-  return useQuery({ queryKey: SESSIONS_KEY, queryFn: loadSessions, staleTime: 10000, refetchInterval: 30000 })
+function useSessions(store) {
+  return useQuery({
+    queryKey: SESSIONS_KEY,
+    queryFn: async () => {
+      const previous = queryClient.getQueryData(SESSIONS_KEY)
+      const next = await loadSessions()
+
+      if (store && previous && queryClient.getQueryData(LIVE_KEY) && hasNewVisibleRows(previous, next)) {
+        const active = await fetchLive(store, next)
+        queryClient.setQueryData(LIVE_KEY, active)
+      }
+
+      return next
+    },
+    staleTime: 10000,
+    refetchInterval: 30000
+  })
 }
 
 /** The live query function: read the open gateway, then feed the unseen tracker. */
@@ -1925,7 +2074,7 @@ function Panel({ store }) {
   const busyBySession = useValue(host.state.busyBySession)
   const focusedId = useValue(host.state.focusedStoredSessionId)
   const focusOwner = host.state.focusedSessionOwner ? useValue(host.state.focusedSessionOwner) : null
-  const sessions = useSessions()
+  const sessions = useSessions(store)
   const live = useLive(store, Boolean(sessions.data))
 
   // The pane going away (hidden, collapsed, closed) stops its polling, so its socket holds go too.
@@ -2038,10 +2187,28 @@ export default {
 
       return ctx.setTimeout(() => void queryClient.invalidateQueries({ queryKey }), ms)
     }
+    // Coalesce live refreshes without resetting the timer on every event, so a
+    // burst of tool.start/tool.complete/session.info events never starves live status.
+    const scheduleLive = () => {
+      if (cancelLive) {
+        return
+      }
+
+      cancelLive = ctx.setTimeout(() => {
+        cancelLive = null
+        void queryClient.invalidateQueries({ queryKey: LIVE_KEY })
+      }, 300)
+    }
 
     // Event-driven list refreshes re-read only the agent concerned; the full sweep stays on its 30 s poll.
     const lists = createListRefresher(
-      key => refreshOwnerList(host, queryClient, key),
+      key =>
+        refreshOwnerList(host, queryClient, key, {
+          syncLive: true,
+          openOwner: openOwnerFor,
+          readLocal: store.prefs.get().readLocal === true,
+          observeLive: (active, data) => store.observeLive(active, currentKeyFor(data))
+        }),
       (fn, ms) => ctx.setTimeout(fn, ms)
     )
     ctx.onDispose(() => lists.cancelAll())
@@ -2102,7 +2269,7 @@ export default {
       const refresh = invalidationFor(event?.type)
 
       if (refresh.live) {
-        cancelLive = later(cancelLive, LIVE_KEY, 300)
+        scheduleLive()
       }
 
       if (refresh.sessions) {
@@ -2111,6 +2278,7 @@ export default {
     })
     ctx.onDispose(() => {
       cancelLive?.()
+      cancelLive = null
       cancelList?.()
       releaseRemoteSockets()
     })

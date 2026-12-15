@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { afterEach, describe, test } from 'node:test'
 
-import plugin, { buildLive, buildView, formatModelName, openOptions, sortRows } from '../desktop/plugin.js'
+import plugin, { buildLive, buildView, collectSessions, formatModelName, openOptions, sortRows } from '../desktop/plugin.js'
 
 const FIXTURE = JSON.parse(readFileSync(new URL('./fixtures/sessions.json', import.meta.url), 'utf8'))
 const LISTED = FIXTURE.filter(r => r.message_count !== 0)
@@ -431,6 +431,72 @@ describe('session model in Sessions tab', () => {
     store.setPrefs({ mode: 'projects' })
     const projectsText = walk(pane.render())
     assert.ok(!projectsText.some(item => item.includes('Gemini 4 Neon') || item.includes('GPT 5.4')), 'Projects tab omits model')
+
+    dispose()
+  })
+
+  test('main chats carry profile.model from profiles.list in Sessions mode, and live model still overrides it', async () => {
+    const collected = await collectSessions({
+      agents: async () => ({
+        agents: [{ connectionId: 'local', connectionLabel: 'This device', connectionKind: 'local', profile: 'atlas', profileMetadata: { display_name: 'Atlas' } }],
+        primaryConnectionId: 'local'
+      }),
+      profileRoutes: async () => [],
+      listPersistedSessions: async () => ({ sessions: [] }),
+      request: async method =>
+        method === 'profiles.list'
+          ? {
+              profiles: [
+                {
+                  name: 'atlas',
+                  model: 'anthropic/claude-sonnet-4-6',
+                  canonical_session: { id: 'bc-root', resolved_id: 'bc-tip', title: 'Bot Chat', preview: 'hi', started_at: 100, last_active: 200, message_count: 5 }
+                }
+              ]
+            }
+          : {}
+    })
+
+    const mainRow = collected.rows.find(r => r.id === 'bc-tip')
+    assert.ok(mainRow, 'main chat collected')
+    assert.equal(mainRow.model, 'anthropic/claude-sonnet-4-6', 'main chat row carries ProfileRow.model')
+
+    const { pane, store, dispose } = setup()
+    store.setPrefs({ mode: 'sessions' })
+
+    // Without live model: renders profile.model.
+    queryState({
+      sessions: { data: collected },
+      live: {
+        data: {
+          byRuntime: {},
+          models: {},
+          waiting: new Set(),
+          working: new Set(),
+          covered: new Set(['agent:local:atlas']),
+          failed: new Map(),
+          ambiguous: new Set()
+        }
+      }
+    })
+    assert.ok(walk(pane.render()).includes('Atlas · Claude Sonnet 4.6'), 'main chat renders profile model in Sessions mode')
+
+    // With live model: live model overrides profile.model.
+    queryState({
+      sessions: { data: collected },
+      live: {
+        data: {
+          byRuntime: {},
+          models: { 'local\natlas\nbc-tip': 'google/gemini-4-neon' },
+          waiting: new Set(),
+          working: new Set(['local\natlas\nbc-tip']),
+          covered: new Set(['agent:local:atlas']),
+          failed: new Map(),
+          ambiguous: new Set()
+        }
+      }
+    })
+    assert.ok(walk(pane.render()).includes('Atlas · Gemini 4 Neon'), 'live model overrides profile model for main chat')
 
     dispose()
   })

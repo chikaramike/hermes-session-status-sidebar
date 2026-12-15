@@ -513,6 +513,7 @@ async function collectMainChats(api, owners, rows, now, agents) {
       connection_id: connectionId,
       profile: owner.profile,
       backend_profile: owner.backendProfile,
+      model: profile?.model || null,
       ...(main.id && main.id !== id ? { _lineage_root_id: main.id } : {})
     })
   }

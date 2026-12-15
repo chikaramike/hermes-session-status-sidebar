@@ -436,12 +436,16 @@ describe('new-chat live sync', () => {
         cache.set(JSON.stringify(key), value)
       }
     }
+    let concurrentAdded = false
     const api = {
       listPersistedSessions: async () => ({ sessions: [{ id: 'a1', message_count: 2 }, { id: 'a-new', message_count: 1 }] }),
       request: async () => {
-        // Simulate another agent patching SESSIONS_KEY while the live read is in flight.
-        const current = cache.get(JSON.stringify(SESSIONS_KEY))
-        cache.set(JSON.stringify(SESSIONS_KEY), { ...current, rows: [...current.rows, row('w-concurrent', HARBOR)] })
+        // Simulate another agent patching SESSIONS_KEY once while the live read is in flight.
+        if (!concurrentAdded) {
+          concurrentAdded = true
+          const current = cache.get(JSON.stringify(SESSIONS_KEY))
+          cache.set(JSON.stringify(SESSIONS_KEY), { ...current, rows: [...current.rows, row('w-concurrent', HARBOR)] })
+        }
         return { sessions: [{ id: 'rt-new', session_key: 'a-new', status: 'working' }] }
       }
     }
@@ -463,5 +467,162 @@ describe('new-chat live sync', () => {
       request: async () => assert.fail('live read not needed when no new row appeared')
     }
     assert.equal(await refreshOwnerList(api, client, ATLAS.key, { syncLive: true, openOwner: () => ATLAS }), true)
+  })
+
+  test('mergeOwnerLive replaces contradictory cross-owner status instead of keeping both buckets', () => {
+    const fernKey = scopedKey('local', 'fern', 'x')
+    const harborKey = scopedKey('harbor', 'wren', 'w1')
+    const existing = {
+      byRuntime: { 'rt-f': fernKey, 'rt-h': harborKey },
+      models: {},
+      waiting: new Set([fernKey, harborKey]),
+      working: new Set(),
+      covered: new Set([ATLAS.key, HARBOR.key]),
+      failed: new Map(),
+      ambiguous: new Set()
+    }
+    const ownerLive = {
+      byRuntime: { 'rt-f': fernKey },
+      models: {},
+      waiting: new Set(),
+      working: new Set([fernKey]),
+      covered: new Set([ATLAS.key]),
+      failed: new Map(),
+      ambiguous: new Set()
+    }
+
+    const merged = mergeOwnerLive(existing, ATLAS.key, ownerLive)
+    assert.equal(merged.waiting.has(fernKey), false, 'stale waiting status cleared for cross-owner key')
+    assert.equal(merged.working.has(fernKey), true, 'new working status applied for cross-owner key')
+    assert.equal(merged.waiting.has(harborKey), true, 'unrelated owner status preserved')
+    assert.equal(statusBucket(row('x', FERN), buildLive(merged, new Set(), {}, new Set())), 'working')
+  })
+
+  test('mergeOwnerLive removes runtime mappings for newly ambiguous keys so errors/completions cannot misattribute', () => {
+    const atlasKey = scopedKey('local', 'atlas', 'shared')
+    const fernKey = scopedKey('local', 'fern', 'shared')
+    const harborKey = scopedKey('harbor', 'wren', 'w1')
+    const existing = {
+      byRuntime: { 'rt-fern': fernKey, 'rt-harbor': harborKey },
+      models: { [fernKey]: 'gemini-4-neon', [harborKey]: 'gpt-5.4' },
+      waiting: new Set(),
+      working: new Set([fernKey]),
+      covered: new Set([ATLAS.key, HARBOR.key]),
+      failed: new Map(),
+      ambiguous: new Set()
+    }
+    const ownerLive = {
+      byRuntime: {},
+      models: {},
+      waiting: new Set(),
+      working: new Set(),
+      covered: new Set([ATLAS.key]),
+      failed: new Map(),
+      ambiguous: new Set([atlasKey, fernKey])
+    }
+
+    const merged = mergeOwnerLive(existing, ATLAS.key, ownerLive)
+    assert.equal('rt-fern' in merged.byRuntime, false, 'runtime mapping to ambiguous key is removed')
+    assert.equal(merged.byRuntime['rt-harbor'], harborKey, 'unambiguous runtime mapping is preserved')
+    assert.equal(fernKey in merged.models, false, 'ambiguous model is cleared')
+    assert.equal(merged.working.has(fernKey), false)
+
+    // A later untagged error on rt-fern must not mark FERN/shared as Errored.
+    const live = buildLive(merged, new Set(['rt-fern']), {}, new Set())
+    assert.equal(statusBucket(row('shared', FERN), live), 'unknown')
+  })
+
+  test('refreshOwnerList evaluates readLocal getter immediately before live dispatch, respecting mid-flight opt-out', async () => {
+    let readLocalEnabled = true
+    const client = cacheClient({ rows: [], agents: OWNERS, unavailable: [] })
+    const api = {
+      listPersistedSessions: async () => {
+        // User turns off readLocal while the list read is in flight.
+        readLocalEnabled = false
+        return { sessions: [{ id: 'f-new', message_count: 1 }] }
+      },
+      requestProfile: async () => assert.fail('must not call requestProfile after readLocal opt-out')
+    }
+
+    const ok = await refreshOwnerList(api, client, FERN.key, {
+      syncLive: true,
+      openOwner: () => ATLAS,
+      readLocal: () => readLocalEnabled
+    })
+    assert.equal(ok, true)
+    assert.deepEqual(client.getQueryData(SESSIONS_KEY).rows.map(r => r.id), ['f-new'])
+  })
+
+  test('refreshOwnerList retries live attribution once when another owner adds a shared id mid-flight', async () => {
+    let liveReads = 0
+    const cache = new Map([
+      [JSON.stringify(SESSIONS_KEY), { rows: [], agents: OWNERS, unavailable: [] }],
+      [
+        JSON.stringify(LIVE_KEY),
+        { byRuntime: {}, models: {}, waiting: new Set(), working: new Set(), covered: new Set([ATLAS.key]), failed: new Map(), ambiguous: new Set() }
+      ]
+    ])
+    const client = {
+      getQueryData: key => cache.get(JSON.stringify(key)),
+      setQueryData: (key, value) => cache.set(JSON.stringify(key), value)
+    }
+    const api = {
+      listPersistedSessions: async () => ({ sessions: [{ id: 'shared-id', message_count: 1 }] }),
+      request: async () => {
+        liveReads += 1
+        if (liveReads === 1) {
+          // Concurrent refresh of FERN publishes the same id while ATLAS awaits its live read.
+          const current = cache.get(JSON.stringify(SESSIONS_KEY))
+          cache.set(JSON.stringify(SESSIONS_KEY), { ...current, rows: [...current.rows, row('shared-id', FERN)] })
+        }
+        return { sessions: [{ id: 'rt-shared', session_key: 'shared-id', status: 'working' }] }
+      }
+    }
+
+    const ok = await refreshOwnerList(api, client, ATLAS.key, { syncLive: true, openOwner: () => ATLAS })
+    assert.equal(ok, true)
+    assert.equal(liveReads, 2, 'retries once when SESSIONS_KEY changed during the live read')
+
+    const sessions = client.getQueryData(SESSIONS_KEY)
+    const active = client.getQueryData(LIVE_KEY)
+    const live = buildLive(active, new Set(), {}, new Set())
+    assert.equal(statusBucket(sessions.rows.find(r => r.profile === 'atlas'), live), 'unknown')
+    assert.equal(statusBucket(sessions.rows.find(r => r.profile === 'fern'), live), 'unknown')
+  })
+
+  test('scheduleLive passes cancelRefetch: false so bursts do not cancel in-flight live reads', async () => {
+    const { host, queryClient } = await import('@hermes/plugin-sdk')
+    const savedHost = { ...host }
+    const savedInvalidate = queryClient.invalidateQueries
+    const invalidations = []
+    const timers = []
+    const storage = new Map()
+    const ctx = {
+      i18n: { register: () => undefined, t: key => key },
+      storage: { get: key => storage.get(key), set: (key, value) => storage.set(key, value) },
+      onDispose: () => undefined,
+      onEvent: (_type, listener) => (ctx.listener = listener),
+      register: () => undefined,
+      setTimeout: (fn, ms) => {
+        const item = { fn, ms, cancelled: false }
+        timers.push(item)
+        return () => (item.cancelled = true)
+      }
+    }
+    queryClient.invalidateQueries = async (filters, options) => {
+      invalidations.push({ filters, options })
+    }
+
+    try {
+      plugin.register(ctx)
+      ctx.listener({ type: 'tool.start', session_id: 'rt-1' })
+      const liveTimer = timers.find(item => !item.cancelled && item.ms === 300)
+      assert.ok(liveTimer)
+      liveTimer.fn()
+      assert.deepEqual(invalidations, [{ filters: { queryKey: LIVE_KEY }, options: { cancelRefetch: false } }])
+    } finally {
+      Object.assign(host, savedHost)
+      queryClient.invalidateQueries = savedInvalidate
+    }
   })
 })

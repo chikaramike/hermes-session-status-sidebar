@@ -1811,7 +1811,7 @@ function useSessions(store) {
       const next = await loadSessions()
 
       if (store && previous && queryClient.getQueryData(LIVE_KEY) && hasNewVisibleRows(previous, next)) {
-        const active = await fetchLive(store, next)
+        const active = await fetchLive(store, next, false)
         queryClient.setQueryData(LIVE_KEY, active)
       }
 

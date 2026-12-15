@@ -8,6 +8,7 @@ import plugin, {
   collectOwnerLive,
   createListRefresher,
   hasNewVisibleRows,
+  heldSocketCount,
   LIST_REFRESH_MS,
   listHolds,
   listOwnerFor,
@@ -15,6 +16,7 @@ import plugin, {
   mergeOwnerLive,
   patchOwnerRows,
   refreshOwnerList,
+  releaseRemoteSockets,
   scopedKey,
   statusBucket
 } from '../desktop/plugin.js'
@@ -461,12 +463,23 @@ describe('new-chat live sync', () => {
   })
 
   test('refreshOwnerList with syncLive skips live read when no new visible row appeared', async () => {
+    let requestCalls = 0
+    let requestProfileCalls = 0
     const client = cacheClient({ rows: [row('a1', ATLAS, { message_count: 1 })], agents: OWNERS, unavailable: [] })
     const api = {
       listPersistedSessions: async () => ({ sessions: [{ id: 'a1', message_count: 2 }] }),
-      request: async () => assert.fail('live read not needed when no new row appeared')
+      request: async () => {
+        requestCalls += 1
+        return { sessions: [] }
+      },
+      requestProfile: async () => {
+        requestProfileCalls += 1
+        return { sessions: [] }
+      }
     }
     assert.equal(await refreshOwnerList(api, client, ATLAS.key, { syncLive: true, openOwner: () => ATLAS }), true)
+    assert.equal(requestCalls, 0, 'open live request is not called when no new visible row appeared')
+    assert.equal(requestProfileCalls, 0, 'profile live request is not called when no new visible row appeared')
   })
 
   test('mergeOwnerLive replaces contradictory cross-owner status instead of keeping both buckets', () => {
@@ -534,6 +547,8 @@ describe('new-chat live sync', () => {
 
   test('refreshOwnerList evaluates readLocal getter immediately before live dispatch, respecting mid-flight opt-out', async () => {
     let readLocalEnabled = true
+    let requestCalls = 0
+    let requestProfileCalls = 0
     const client = cacheClient({ rows: [], agents: OWNERS, unavailable: [] })
     const api = {
       listPersistedSessions: async () => {
@@ -541,7 +556,14 @@ describe('new-chat live sync', () => {
         readLocalEnabled = false
         return { sessions: [{ id: 'f-new', message_count: 1 }] }
       },
-      requestProfile: async () => assert.fail('must not call requestProfile after readLocal opt-out')
+      request: async () => {
+        requestCalls += 1
+        return { sessions: [] }
+      },
+      requestProfile: async () => {
+        requestProfileCalls += 1
+        return { sessions: [] }
+      }
     }
 
     const ok = await refreshOwnerList(api, client, FERN.key, {
@@ -550,6 +572,8 @@ describe('new-chat live sync', () => {
       readLocal: () => readLocalEnabled
     })
     assert.equal(ok, true)
+    assert.equal(requestCalls, 0, 'must not call open request for a non-open local agent')
+    assert.equal(requestProfileCalls, 0, 'must not call requestProfile after readLocal opt-out')
     assert.deepEqual(client.getQueryData(SESSIONS_KEY).rows.map(r => r.id), ['f-new'])
   })
 
@@ -623,6 +647,86 @@ describe('new-chat live sync', () => {
     } finally {
       Object.assign(host, savedHost)
       queryClient.invalidateQueries = savedInvalidate
+    }
+  })
+
+  test('useSessions continuation refreshes live status with retain=false and takes no socket holds', async () => {
+    const { host, queryClient } = await import('@hermes/plugin-sdk')
+    const savedHost = { ...host }
+    const savedSessions = queryClient.getQueryData(SESSIONS_KEY)
+    const savedLive = queryClient.getQueryData(LIVE_KEY)
+    const savedUseQuery = globalThis.__sssUseQuery
+    let sessionsQueryFn = null
+    let retainCalls = 0
+    let pane = null
+    const storage = new Map()
+    const ctx = {
+      i18n: { register: () => undefined, t: key => key },
+      storage: { get: key => storage.get(key), set: (key, value) => storage.set(key, value) },
+      onDispose: () => undefined,
+      onEvent: () => () => undefined,
+      register: entry => {
+        if (entry.id === 'panel') pane = entry
+      },
+      setTimeout: () => () => undefined
+    }
+
+    releaseRemoteSockets()
+    Object.assign(host, {
+      state: { ...host.state, profile: { get: () => 'atlas' }, connectionId: { get: () => 'local' } },
+      agents: async () => ({
+        agents: [
+          { connectionId: 'local', connectionLabel: 'This device', connectionKind: 'local', profile: 'atlas' },
+          { connectionId: 'harbor', connectionLabel: 'Harbor', connectionKind: 'remote', profile: 'wren' }
+        ],
+        primaryConnectionId: 'local'
+      }),
+      profileRoutes: async () => [],
+      listPersistedSessions: async route =>
+        route?.connectionId === 'harbor'
+          ? { sessions: [{ id: 'w-new', message_count: 1, source: 'desktop' }] }
+          : { sessions: [{ id: 'a1', message_count: 1, source: 'desktop' }] },
+      request: async () => ({ sessions: [] }),
+      requestProfile: async () => ({ sessions: [{ id: 'rt-w', session_key: 'w-new', status: 'working' }] }),
+      retainProfileSocket: () => {
+        retainCalls += 1
+        return () => undefined
+      }
+    })
+    queryClient.setQueryData(SESSIONS_KEY, { rows: [row('a1', ATLAS)], agents: { [ATLAS.key]: ATLAS, [HARBOR.key]: HARBOR }, unavailable: [] })
+    queryClient.setQueryData(LIVE_KEY, {
+      byRuntime: {},
+      models: {},
+      waiting: new Set(),
+      working: new Set(),
+      covered: new Set([ATLAS.key, HARBOR.key]),
+      failed: new Map(),
+      ambiguous: new Set()
+    })
+    globalThis.__sssUseQuery = options => {
+      if (options?.queryKey?.[1] === 'sessions') sessionsQueryFn = options.queryFn
+      return { data: queryClient.getQueryData(options.queryKey), isPending: false, isError: false, refetch: () => undefined }
+    }
+
+    try {
+      plugin.register(ctx)
+      const root = pane.render()
+      root.type(root.props)
+      assert.equal(typeof sessionsQueryFn, 'function', 'captured useSessions queryFn')
+
+      const next = await sessionsQueryFn()
+      const active = queryClient.getQueryData(LIVE_KEY)
+      const remoteRow = next.rows.find(r => r.id === 'w-new')
+      assert.ok(remoteRow, 'sweep returned the new remote row')
+      assert.equal(statusBucket(remoteRow, buildLive(active, new Set(), {}, new Set())), 'working')
+      assert.equal(retainCalls, 0, 'one-shot continuation must not call retainProfileSocket')
+      assert.equal(heldSocketCount(), 0, 'one-shot continuation must leave zero socket holds')
+    } finally {
+      releaseRemoteSockets()
+      globalThis.__sssUseQuery = savedUseQuery
+      Object.assign(host, savedHost)
+      queryClient.setQueryData(SESSIONS_KEY, savedSessions)
+      queryClient.setQueryData(LIVE_KEY, savedLive)
     }
   })
 })

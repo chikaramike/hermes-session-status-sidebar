@@ -984,7 +984,19 @@ export function mergeOwnerLive(existing, ownerKey, ownerLive) {
     Object.assign(merged.byRuntime, ownerLive.byRuntime)
     Object.assign(merged.models, ownerLive.models)
 
-    for (const name of ['waiting', 'working', 'covered', 'ambiguous']) {
+    for (const key of ownerLive.waiting || []) {
+      merged.working.delete(key)
+      merged.ambiguous.delete(key)
+      merged.waiting.add(key)
+    }
+
+    for (const key of ownerLive.working || []) {
+      merged.waiting.delete(key)
+      merged.ambiguous.delete(key)
+      merged.working.add(key)
+    }
+
+    for (const name of ['covered', 'ambiguous']) {
       for (const value of ownerLive[name] || []) {
         merged[name].add(value)
       }
@@ -994,12 +1006,18 @@ export function mergeOwnerLive(existing, ownerKey, ownerLive) {
       merged.failed.set(key, value)
     }
 
-    // If an item became ambiguous on this read, clear any stale working/waiting
-    // entries for those keys carried over from before.
+    // If an item became ambiguous on this read, clear any stale working/waiting,
+    // model and runtime mappings pointing at those keys.
     for (const key of merged.ambiguous) {
       merged.working.delete(key)
       merged.waiting.delete(key)
       delete merged.models[key]
+    }
+
+    for (const [runtimeId, key] of Object.entries(merged.byRuntime)) {
+      if (merged.ambiguous.has(key)) {
+        delete merged.byRuntime[runtimeId]
+      }
     }
   }
 
@@ -1727,21 +1745,46 @@ export async function refreshOwnerList(api, client, ownerKey, options) {
   let patched = patchOwnerRows(latest, current, page.sessions)
 
   if (options?.syncLive && hasNewVisibleRows(latest, patched)) {
-    const openOwner = typeof options.openOwner === 'function' ? options.openOwner(patched) : null
-    const ownerLive = await collectOwnerLive(api, current, openOwner, {
-      owners: patched.agents,
-      rows: patched.rows,
-      readLocal: options.readLocal === true
-    })
+    const readLive = data => {
+      const target = data.agents?.[ownerKey]
 
-    const fresh = client.getQueryData(SESSIONS_KEY)
-    const freshOwner = fresh?.agents?.[ownerKey]
+      if (!target) {
+        return Promise.resolve(null)
+      }
+
+      const openOwner = typeof options.openOwner === 'function' ? options.openOwner(data) : null
+      const readLocal = typeof options.readLocal === 'function' ? options.readLocal() === true : options.readLocal === true
+
+      return collectOwnerLive(api, target, openOwner, {
+        owners: data.agents,
+        rows: data.rows,
+        readLocal
+      })
+    }
+
+    let ownerLive = await readLive(patched)
+    let fresh = client.getQueryData(SESSIONS_KEY)
+    let freshOwner = fresh?.agents?.[ownerKey]
 
     if (!freshOwner) {
       return false
     }
 
     patched = patchOwnerRows(fresh, freshOwner, page.sessions)
+
+    // If another owner's list changed while we awaited, re-read once against the
+    // final rows so cross-owner attribution and ambiguity reflect both updates.
+    if (fresh !== latest && ownerLive) {
+      ownerLive = await readLive(patched)
+      fresh = client.getQueryData(SESSIONS_KEY)
+      freshOwner = fresh?.agents?.[ownerKey]
+
+      if (!freshOwner) {
+        return false
+      }
+
+      patched = patchOwnerRows(fresh, freshOwner, page.sessions)
+    }
 
     if (ownerLive) {
       const merged = mergeOwnerLive(client.getQueryData(LIVE_KEY), freshOwner.key, ownerLive)
@@ -2254,7 +2297,7 @@ export default {
 
       cancelLive = ctx.setTimeout(() => {
         cancelLive = null
-        void queryClient.invalidateQueries({ queryKey: LIVE_KEY })
+        void queryClient.invalidateQueries({ queryKey: LIVE_KEY }, { cancelRefetch: false })
       }, 300)
     }
 
@@ -2264,7 +2307,7 @@ export default {
         refreshOwnerList(host, queryClient, key, {
           syncLive: true,
           openOwner: openOwnerFor,
-          readLocal: store.prefs.get().readLocal === true,
+          readLocal: () => store.prefs.get().readLocal === true,
           observeLive: (active, data) => store.observeLive(active, currentKeyFor(data))
         }),
       (fn, ms) => ctx.setTimeout(fn, ms)

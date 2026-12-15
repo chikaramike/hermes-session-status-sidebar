@@ -48,16 +48,29 @@ Beta. Not yet published to the plugin catalog; install it by hand as described i
 
 ## Beta install
 
-The beta is a single file, `plugin.js`, attached to the [v0.1.0-beta release](https://github.com/chikaramike/hermes-session-status-sidebar/releases/tag/v0.1.0-beta). It needs Hermes Desktop 1.0.0 or newer.
+The beta is a single file, `plugin.js`, attached to each [GitHub release](https://github.com/chikaramike/hermes-session-status-sidebar/releases) (all current releases are pre-releases). Install from a release, not from `main`: `main` can hold unreleased commits. It needs Hermes Desktop 1.0.0 or newer.
 
-1. Download `plugin.js` from the release.
-2. Put it in `<HERMES_HOME>/desktop-plugins/session-status-sidebar/plugin.js`. Create the folder if it does not exist.
+1. Open the latest release and download its `plugin.js`. The release notes list the file's sha256.
+2. Check the download: `shasum -a 256 plugin.js` (macOS) or `sha256sum plugin.js` (Linux) must print the sha256 from the release notes. If it does not match, do not install it.
+3. Put it in `<HERMES_HOME>/desktop-plugins/session-status-sidebar/plugin.js`. Create the folder if it does not exist.
    - macOS and Linux: `HERMES_HOME` defaults to `~/.hermes`, so the path is `~/.hermes/desktop-plugins/session-status-sidebar/plugin.js`.
    - If you set `HERMES_HOME` yourself, use that folder instead.
    - Hermes Webapp: the folder is on the machine that serves the Webapp, under that machine's `HERMES_HOME`.
    - In Desktop, the folder button in Settings > Plugins opens the desktop plugins folder for you.
-3. Open the command palette (Cmd+K on macOS, Ctrl+K on Linux) and run "Reload desktop plugins".
-4. Turn on "Session Status Sidebar" in Settings > Plugins. A "Chat status" tab appears in the right sidebar.
+4. Open the command palette (Cmd+K on macOS, Ctrl+K on Linux) and run "Reload desktop plugins".
+5. Turn on "Session Status Sidebar" in Settings > Plugins. A "Chat status" tab appears in the right sidebar.
+
+### Updating
+
+The same steps work as an update; a script or agent can automate them:
+
+1. Read the latest release from `https://api.github.com/repos/chikaramike/hermes-session-status-sidebar/releases` (include pre-releases) and compare its tag with the one you have installed.
+2. If it is newer, download its `plugin.js` to a temporary file and check its sha256 against the release notes.
+3. Keep the installed file as `plugin.js.prev` in the same folder, then move the new file into place.
+4. Write `SOURCE.txt` next to it with the release tag, the sha256 and the install date, so the next update knows what is installed.
+5. Reload desktop plugins.
+
+To roll back, move `plugin.js.prev` back to `plugin.js` (or download an older release's `plugin.js`), update `SOURCE.txt`, and reload desktop plugins.
 
 Known limits in the beta:
 

@@ -35,3 +35,7 @@ Use Conventional Commits with a scope, for example `feat(panel): add group by co
 ## License
 
 By contributing you agree that your contributions are licensed under the MIT License.
+
+## Releases
+
+Each release is a GitHub pre-release (while in beta) tagged `vX.Y.Z-beta`, with `desktop/plugin.js` from the tagged commit attached as `plugin.js`. The release notes must include a line `plugin.js sha256: <hash>`, computed from the attached file; the README's install and update steps rely on it.

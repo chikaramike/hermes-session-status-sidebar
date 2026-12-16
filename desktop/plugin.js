@@ -280,6 +280,8 @@ export function filterRows(entries, buckets, needsYouOnly) {
 /** Rows requested per agent. The SDK caps a page at 500, ordered by creation. */
 export const SESSION_LIMIT = 500
 
+const LIVE_REMOTE_TIMEOUT_MS = 8000
+
 const errorText = error => (error && typeof error === 'object' && 'message' in error ? String(error.message) : String(error))
 
 /**
@@ -460,43 +462,22 @@ export function activeConnection(api, agents) {
   return (agents || []).every(agent => (agent.connectionId || 'local') === 'local') ? 'local' : null
 }
 
-/**
- * Agents' main chats. The stored-session list never returns hidden rows, so
- * read each profile's `canonical_session` from the active gateway's
- * `profiles.list` (one call; it reads every profile's store without dialing
- * their backends; core's roster polls it too). `host.request` follows the
- * active gateway, so rows are bound to that gateway's connection, and skipped
- * when the connection cannot be told. Rows use the live tip id.
- * `include_sessions` is a read; core may repair a recoverably archived main
- * chat while answering it, which is core behavior, not a plugin write.
- */
-async function collectMainChats(api, owners, rows, now, agents) {
-  const connectionId = activeConnection(api, agents)
-
-  if (typeof api.request !== 'function' || !connectionId) {
-    return []
-  }
-
-  let result
-
-  try {
-    result = await api.request('profiles.list', { include_sessions: true })
-  } catch {
-    return []
-  }
-
-  const seen = new Set(rows.map(rowKey))
+function mainChatRowsFor(connectionId, result, owners, seen, now) {
   const out = []
 
   for (const profile of Array.isArray(result?.profiles) ? result.profiles : []) {
     const main = profile?.canonical_session
-    const owner = Object.values(owners).find(item => item.connectionId === connectionId && item.backendProfile === profile?.name)
+    const owner = Object.values(owners).find(
+      item => item.connectionId === connectionId && item.backendProfile === profile?.name && item.listed !== false
+    )
     const id = main && (main.resolved_id || main.id)
+    const key = owner && id ? scopedKey(connectionId, owner.profile, id) : null
 
-    if (!owner || !id || seen.has(scopedKey(connectionId, owner.profile, id))) {
+    if (!key || seen.has(key)) {
       continue
     }
 
+    seen.add(key)
     const lastActive = Number(main.last_active || main.started_at || 0)
 
     out.push({
@@ -516,6 +497,78 @@ async function collectMainChats(api, owners, rows, now, agents) {
       model: profile?.model || null,
       ...(main.id && main.id !== id ? { _lineage_root_id: main.id } : {})
     })
+  }
+
+  return out
+}
+
+/**
+ * Agents' main chats. The stored-session list never returns hidden rows, so
+ * read each profile's `canonical_session` from `profiles.list` (one call per
+ * connection; it reads every profile's store without dialing their backends;
+ * core's roster polls it too). Reads the active gateway through `host.request`
+ * when its connection can be told, plus each distinct non-active remote (URL)
+ * connection whose chat list loaded through `host.requestProfile` (never ssh,
+ * cloud, unknown or non-active local connections). Rows are bound to the
+ * connection that answered and use the live tip id. `include_sessions` is a
+ * read; core may repair a recoverably archived main chat while answering it,
+ * which is core behavior, not a plugin write.
+ */
+async function collectMainChats(api, owners, rows, now, agents) {
+  const activeId = activeConnection(api, agents)
+  const queries = []
+
+  if (typeof api.request === 'function' && activeId) {
+    queries.push({
+      connectionId: activeId,
+      read: () => api.request('profiles.list', { include_sessions: true })
+    })
+  }
+
+  if (typeof api.requestProfile === 'function') {
+    const remoteByConnection = new Map()
+
+    for (const owner of Object.values(owners || {})) {
+      if (owner.kind !== 'remote' || owner.listed !== true || !owner.liveRoute || owner.connectionId === activeId) {
+        continue
+      }
+
+      const existing = remoteByConnection.get(owner.connectionId)
+
+      if (!existing || (existing.backendProfile !== 'default' && owner.backendProfile === 'default')) {
+        remoteByConnection.set(owner.connectionId, owner)
+      }
+    }
+
+    for (const [connectionId, owner] of remoteByConnection) {
+      queries.push({
+        connectionId,
+        read: () => api.requestProfile(owner.liveRoute, 'profiles.list', { include_sessions: true }, LIVE_REMOTE_TIMEOUT_MS)
+      })
+    }
+  }
+
+  if (queries.length === 0) {
+    return []
+  }
+
+  const results = await Promise.all(
+    queries.map(async ({ connectionId, read }) => {
+      try {
+        return { connectionId, result: await read() }
+      } catch {
+        return { connectionId, result: null }
+      }
+    })
+  )
+
+  const seen = new Set(rows.map(rowKey))
+  const out = []
+
+  for (const { connectionId, result } of results) {
+    if (result) {
+      out.push(...mainChatRowsFor(connectionId, result, owners, seen, now))
+    }
   }
 
   return out
@@ -583,6 +636,18 @@ export function openGatewayOwner(owners, connectionId, profile) {
   const list = Object.values(owners || {}).filter(owner => owner.connectionId === connection)
 
   return list.find(owner => owner.profile === name) ?? list.find(owner => owner.backendProfile === name) ?? null
+}
+
+/**
+ * The open gateway owner derived from SDK `host.state`: prefers
+ * `gatewayProfile` (the window socket's actual home profile, which does not
+ * move with tile focus across connections), falling back to `profile` on older
+ * Desktop builds.
+ */
+export function openGatewayOwnerForState(owners, state) {
+  const read = name => state?.[name]?.get?.() ?? null
+
+  return openGatewayOwner(owners, read('connectionId'), read('gatewayProfile') || read('profile'))
 }
 
 const emptyLive = () => ({
@@ -776,7 +841,11 @@ export function remoteLiveOwners(owners, openOwner, { readLocal = false } = {}) 
   )
 }
 
-const LIVE_REMOTE_TIMEOUT_MS = 8000
+const activeListParams = owner => {
+  const profile = owner?.backendProfile || owner?.profile
+
+  return profile ? { profile } : {}
+}
 
 // Sockets held open for polled remote agents (owner key -> release). Without
 // a hold, a route that does not ride the window's own connection would open
@@ -871,7 +940,11 @@ export async function collectAllLive(api, openOwner, options) {
       const own = { owners: { [owner.key]: owner }, rows: rows.filter(row => agentKey(row.connection_id || 'local', row.profile) === owner.key) }
 
       try {
-        return parseActiveList(await api.requestProfile(owner.liveRoute, 'session.active_list', {}, LIVE_REMOTE_TIMEOUT_MS), owner, own)
+        return parseActiveList(
+          await api.requestProfile(owner.liveRoute, 'session.active_list', activeListParams(owner), LIVE_REMOTE_TIMEOUT_MS),
+          owner,
+          own
+        )
       } catch (error) {
         const live = emptyLive()
         live.failed.set(owner.key, errorText(error))
@@ -931,7 +1004,11 @@ export async function collectOwnerLive(api, owner, openOwner, options) {
   const own = { owners: { [owner.key]: owner }, rows: rows.filter(row => agentKey(row.connection_id || 'local', row.profile) === owner.key) }
 
   try {
-    return parseActiveList(await api.requestProfile(owner.liveRoute, 'session.active_list', {}, LIVE_REMOTE_TIMEOUT_MS), owner, own)
+    return parseActiveList(
+      await api.requestProfile(owner.liveRoute, 'session.active_list', activeListParams(owner), LIVE_REMOTE_TIMEOUT_MS),
+      owner,
+      own
+    )
   } catch (error) {
     const live = emptyLive()
     live.failed.set(owner.key, errorText(error))
@@ -1697,7 +1774,7 @@ const LIVE_KEY = [ID, 'live']
 const loadSessions = () => collectSessions(host)
 const atomValue = name => host.state[name]?.get?.() ?? null
 // Live status comes only from the gateway this window already has open (see openGatewayOwner).
-const openOwnerFor = data => openGatewayOwner(data?.agents ?? {}, atomValue('connectionId'), atomValue('profile'))
+const openOwnerFor = data => openGatewayOwnerForState(data?.agents ?? {}, host.state)
 const loadLiveFor = (data, prefs = DEFAULT_PREFS, retain = true) =>
   collectAllLive(host, openOwnerFor(data), {
     owners: data?.agents ?? {},

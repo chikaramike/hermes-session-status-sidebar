@@ -1,22 +1,24 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 
-import { DEFAULT_PREFS, groupLabel, nextNeedsYou, normalizePrefs, STATUS_ORDER, toggleBucket } from '../desktop/plugin.js'
+import { DEFAULT_PREFS, GROUP_MODES, groupLabel, nextNeedsYou, normalizePrefs, STATUS_ORDER, toggleBucket } from '../desktop/plugin.js'
 
 describe('normalizePrefs', () => {
-  test('defaults: Agents, all statuses, not Needs you only, local reads off', () => {
-    assert.deepEqual(DEFAULT_PREFS, { mode: 'agents', buckets: null, needsYouOnly: false, readLocal: false })
+  test('defaults: Sessions first, all statuses, not Needs you only, local reads off', () => {
+    assert.deepEqual(GROUP_MODES, ['sessions', 'projects', 'agents'])
+    assert.deepEqual(DEFAULT_PREFS, { mode: 'sessions', buckets: null, needsYouOnly: false, readLocal: false })
     assert.deepEqual(normalizePrefs(undefined), DEFAULT_PREFS)
     assert.deepEqual(normalizePrefs('junk'), DEFAULT_PREFS)
   })
 
-  test('keeps valid values and drops unknown ones', () => {
+  test('keeps valid values (including saved Agents or Projects) and drops unknown ones', () => {
     assert.deepEqual(normalizePrefs({ mode: 'projects', buckets: ['unread', 'nope', 'working', 'unread'], needsYouOnly: true, extra: 1 }), {
       mode: 'projects',
       buckets: ['unread', 'working'],
       needsYouOnly: true,
       readLocal: false
     })
+    assert.equal(normalizePrefs({ mode: 'agents' }).mode, 'agents')
     assert.equal(normalizePrefs({ readLocal: true }).readLocal, true)
     assert.equal(normalizePrefs({ readLocal: 'yes' }).readLocal, false)
     assert.deepEqual(normalizePrefs({ mode: 'tree', buckets: 'unread', needsYouOnly: 'yes' }), DEFAULT_PREFS)

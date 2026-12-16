@@ -179,9 +179,9 @@ describe('groupRows', () => {
     }
   })
 
-  test('unknown mode falls back to Agents', () => {
+  test('unknown mode falls back to Sessions', () => {
     const sorted = sortRows(FIXTURE, live())
-    assert.deepEqual(groupRows(sorted, 'nope'), groupRows(sorted, 'agents'))
+    assert.deepEqual(groupRows(sorted, 'nope'), groupRows(sorted, 'sessions'))
   })
 
   test('fixture invariants hold in every mode and live state', () => {
@@ -193,7 +193,7 @@ describe('groupRows', () => {
 
     for (const state of lives) {
       const sorted = sortRows(FIXTURE, state)
-      for (const mode of ['agents', 'sessions', 'projects']) {
+      for (const mode of ['sessions', 'projects', 'agents']) {
         const groups = groupRows(sorted, mode)
         const seen = groups.flatMap(group => ids(group.entries))
         assert.equal(seen.length, FIXTURE.length, `${mode}: every row exactly once`)

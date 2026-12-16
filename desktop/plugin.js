@@ -168,7 +168,7 @@ export function isMessagingRow(row) {
   return MESSAGING_SOURCES.has(normalizeSource(row.source))
 }
 
-export const GROUP_MODES = Object.freeze(['agents', 'sessions', 'projects'])
+export const GROUP_MODES = Object.freeze(['sessions', 'projects', 'agents'])
 
 /** One agent = one profile on one connection (the same profile name can live on two machines). */
 export const agentKey = (connectionId, profile) => `agent:${connectionId || 'local'}:${profile}`
@@ -198,10 +198,10 @@ function groupIdentity(row, mode) {
  * Entries keep their sorted order inside a group. A group ranks by its most
  * urgent chat, then its latest activity, then key.
  * @param {{ row: object, bucket: string, rank: number }[]} sorted
- * @param {'agents' | 'sessions' | 'projects'} mode  Unknown values mean 'agents'.
+ * @param {'sessions' | 'projects' | 'agents'} mode  Unknown values mean 'sessions'.
  */
 export function groupRows(sorted, mode) {
-  const resolved = GROUP_MODES.includes(mode) ? mode : 'agents'
+  const resolved = GROUP_MODES.includes(mode) ? mode : 'sessions'
   const groups = new Map()
 
   for (const entry of sorted) {
@@ -1420,7 +1420,7 @@ export function createListRefresher(run, schedule, delay = LIST_REFRESH_MS) {
 // Panel state: preferences and view (pure), store (ctx.storage-backed)
 // ---------------------------------------------------------------------------
 
-export const DEFAULT_PREFS = Object.freeze({ mode: 'agents', buckets: null, needsYouOnly: false, readLocal: false })
+export const DEFAULT_PREFS = Object.freeze({ mode: 'sessions', buckets: null, needsYouOnly: false, readLocal: false })
 
 /** Saved preferences, with anything unknown dropped. `buckets: null` means all statuses. */
 export function normalizePrefs(raw) {

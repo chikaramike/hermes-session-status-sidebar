@@ -301,6 +301,29 @@ describe('agents main chats from profiles.list', () => {
     assert.equal(rows.some(r => r.connection_id === 'studio' && r.id === 'st-main'), true)
     assert.equal(rows.some(r => r.connection_id === 'harbor' && r.id === 'h1'), true)
   })
+
+  test('active source keeps canonical main chat from profiles.list when its persisted listing fails', async () => {
+    const api = fakeApi({
+      agents: [LOCAL],
+      failures: { 'local:atlas': 'store unavailable' }
+    })
+    api.state = { connectionId: { get: () => 'local' } }
+    api.request = async method =>
+      method === 'profiles.list'
+        ? { profiles: [{ name: 'atlas', canonical_session: { id: 'active-main', resolved_id: 'active-main', title: 'Bot Chat', message_count: 4, last_active: NOW - 10 } }] }
+        : {}
+
+    const { rows, unavailable } = await collectSessions(api, NOW)
+    const main = rows.find(r => r.id === 'active-main')
+    assert.ok(main, 'canonical main chat is kept even when listPersistedSessions threw')
+    assert.equal(main.connection_id, 'local')
+    assert.equal(main.profile, 'atlas')
+    assert.equal(main.title, 'Bot Chat')
+    assert.equal(main.hidden, true)
+    assert.equal(unavailable.length, 1, 'listing warning is still reported')
+    assert.equal(unavailable[0].connectionId, 'local')
+    assert.equal(unavailable[0].reason, 'unreachable')
+  })
 })
 
 describe('projectProfiles', () => {

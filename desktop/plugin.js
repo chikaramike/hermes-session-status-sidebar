@@ -467,9 +467,7 @@ function mainChatRowsFor(connectionId, result, owners, seen, now) {
 
   for (const profile of Array.isArray(result?.profiles) ? result.profiles : []) {
     const main = profile?.canonical_session
-    const owner = Object.values(owners).find(
-      item => item.connectionId === connectionId && item.backendProfile === profile?.name && item.listed !== false
-    )
+    const owner = Object.values(owners).find(item => item.connectionId === connectionId && item.backendProfile === profile?.name)
     const id = main && (main.resolved_id || main.id)
     const key = owner && id ? scopedKey(connectionId, owner.profile, id) : null
 

@@ -354,8 +354,8 @@ describe('new-chat live sync', () => {
         asked.push(['open', method])
         return { sessions: [{ id: 'rt-a', session_key: 'a1', status: 'working' }] }
       },
-      requestProfile: async (route, method) => {
-        asked.push(['profile', route.profile, method])
+      requestProfile: async (route, method, params) => {
+        asked.push(['profile', route.profile, method, params])
         return { sessions: [{ id: 'rt-w', session_key: 'w1', status: 'working' }] }
       },
       retainProfileSocket: () => assert.fail('one-shot read must not retain a socket')
@@ -377,8 +377,8 @@ describe('new-chat live sync', () => {
 
     assert.deepEqual(asked, [
       ['open', 'session.active_list'],
-      ['profile', 'wren', 'session.active_list'],
-      ['profile', 'fern', 'session.active_list']
+      ['profile', 'wren', 'session.active_list', { profile: 'wren' }],
+      ['profile', 'fern', 'session.active_list', { profile: 'fern' }]
     ])
   })
 

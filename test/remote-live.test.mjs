@@ -129,6 +129,42 @@ describe('collectAllLive', () => {
     assert.equal(statusBucket(row('w1', WREN), live), 'unknown')
     assert.equal(statusBucket(row('a1', ATLAS), live), 'idle')
   })
+
+  test('passes { profile: owner.backendProfile } on secondary remote session.active_list calls', async () => {
+    // Simulates a secondary sharedRemote gateway that defaults unscoped RPCs to "default"
+    // and routes to a sibling authority only when params.profile is supplied.
+    const ALIASED = owner('harbor', 'alias-wren', 'remote', { backendProfile: 'wren' })
+    const owners = { [FERN.key]: FERN, [ATLAS.key]: ATLAS, [ALIASED.key]: ALIASED, [LARK.key]: LARK }
+    const rows = [row('f1', FERN), row('a1', ATLAS), row('w1', ALIASED), row('l1', LARK)]
+    const calls = []
+    const byProfile = {
+      default: { sessions: [] },
+      atlas: { sessions: [{ id: 'rt-a', session_key: 'a1', status: 'working' }] },
+      wren: { sessions: [{ id: 'rt-w', session_key: 'w1', status: 'waiting' }] }
+    }
+    const api = {
+      request: async () => ({ sessions: [] }),
+      requestProfile: async (route, method, params, timeoutMs) => {
+        calls.push({ route, method, params, timeoutMs })
+        if (params?.profile === 'lark') throw new Error('profile_mismatch')
+        return byProfile[params?.profile || 'default'] ?? { sessions: [] }
+      }
+    }
+
+    const active = await collectAllLive(api, FERN, { owners, rows, activeConnectionId: 'local', retain: false })
+    const live = buildLive(active, new Set(), {})
+    assert.deepEqual(
+      calls.map(c => [c.route.profile, c.method, c.params]),
+      [
+        ['atlas', 'session.active_list', { profile: 'atlas' }],
+        ['alias-wren', 'session.active_list', { profile: 'wren' }],
+        ['lark', 'session.active_list', { profile: 'lark' }]
+      ]
+    )
+    assert.equal(statusBucket(row('a1', ATLAS), live), 'working')
+    assert.equal(statusBucket(row('w1', ALIASED), live), 'needs-input')
+    assert.equal(statusBucket(row('l1', LARK), live), 'unknown', 'failed remote read stays unknown, never idle')
+  })
 })
 
 describe('collectSessions marks kind and whether the list loaded', () => {

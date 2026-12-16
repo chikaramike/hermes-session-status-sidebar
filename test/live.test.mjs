@@ -10,6 +10,7 @@ import {
   nextErrored,
   nextUnseen,
   openGatewayOwner,
+  openGatewayOwnerForState,
   ownerOfKey,
   parseActiveList,
   pollInterval,
@@ -101,6 +102,31 @@ describe('openGatewayOwner (B1: only the open gateway is read)', () => {
     assert.equal(openGatewayOwner(OWNERS, 'studio', 'atlas'), STUDIO_ATLAS)
     assert.equal(openGatewayOwner(OWNERS, 'local', 'missing'), null)
     assert.equal(openGatewayOwner({}, 'local', 'atlas'), null)
+  })
+
+  test('openGatewayOwnerForState prefers gatewayProfile over focused profile, falling back when absent', () => {
+    // Focused on a remote agent whose profile does not exist locally: socket home stays local:atlas.
+    const focusedElsewhere = {
+      connectionId: { get: () => 'local' },
+      gatewayProfile: { get: () => 'atlas' },
+      profile: { get: () => 'remote-only' }
+    }
+    assert.equal(openGatewayOwnerForState(OWNERS, focusedElsewhere), ATLAS)
+
+    // Older Desktop builds without gatewayProfile fall back to profile.
+    const legacyState = {
+      connectionId: { get: () => 'local' },
+      profile: { get: () => 'wren' }
+    }
+    assert.equal(openGatewayOwnerForState(OWNERS, legacyState), WREN)
+
+    // Empty gatewayProfile also falls back to profile.
+    const emptyGatewayProfile = {
+      connectionId: { get: () => 'local' },
+      gatewayProfile: { get: () => '' },
+      profile: { get: () => 'atlas' }
+    }
+    assert.equal(openGatewayOwnerForState(OWNERS, emptyGatewayProfile), ATLAS)
   })
 })
 

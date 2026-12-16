@@ -201,6 +201,129 @@ describe('agents main chats from profiles.list', () => {
     api.request = async () => { throw new Error('nope') }
     assert.deepEqual((await collectSessions(api, NOW)).rows.map(r => r.id), ['a1'])
   })
+
+  test('secondary remote URL connections also contribute canonical main chats once per connection', async () => {
+    const harborDefault = { connectionId: 'harbor', connectionKind: 'remote', connectionLabel: 'Harbor', profile: 'default', targetProfile: 'default' }
+    const harborWren = { connectionId: 'harbor', connectionKind: 'remote', connectionLabel: 'Harbor', profile: 'wren', targetProfile: 'wren' }
+    const api = fakeApi({
+      agents: [LOCAL, harborDefault, harborWren],
+      pages: { 'local:atlas': [{ id: 'a1', message_count: 2 }], 'harbor:default': [{ id: 'h1', message_count: 2 }], 'harbor:wren': [] }
+    })
+    api.state = { connectionId: { get: () => 'local' } }
+    const openCalls = []
+    const profileCalls = []
+    api.request = async (method, params) => {
+      openCalls.push([method, params])
+      return method === 'profiles.list' ? profilesList : {}
+    }
+    api.requestProfile = async (route, method, params, timeoutMs) => {
+      profileCalls.push({ route, method, params, timeoutMs })
+      assert.equal(route.connectionId, 'harbor')
+      assert.equal(method, 'profiles.list')
+      assert.deepEqual(params, { include_sessions: true })
+      assert.ok(timeoutMs > 0)
+      return {
+        profiles: [
+          { name: 'default', model: 'google/gemini-4-neon', canonical_session: { id: 'hb-root', resolved_id: 'hb-tip', title: 'Bot Chat', preview: 'hello', started_at: NOW - 600, last_active: NOW - 10, message_count: 8 } },
+          { name: 'wren', canonical_session: { id: 'hw-1', resolved_id: 'hw-1', title: 'Bot Chat', preview: 'ready', started_at: NOW - 300, last_active: NOW - 20, message_count: 3 } }
+        ]
+      }
+    }
+
+    const { rows } = await collectSessions(api, NOW)
+    assert.deepEqual(openCalls, [['profiles.list', { include_sessions: true }]])
+    assert.equal(profileCalls.length, 1, 'one profiles.list call per remote connection')
+    assert.equal(profileCalls[0].route.profile, 'default', 'prefers the default route on that connection')
+
+    const localMain = rows.find(r => r.connection_id === 'local' && r.id === 'bc-tip')
+    const remoteMain = rows.find(r => r.connection_id === 'harbor' && r.id === 'hb-tip')
+    const remoteWrenMain = rows.find(r => r.connection_id === 'harbor' && r.id === 'hw-1')
+    assert.ok(localMain)
+    assert.equal(remoteMain.profile, 'default')
+    assert.equal(remoteMain.backend_profile, 'default')
+    assert.equal(remoteMain.hidden, true)
+    assert.equal(remoteMain.title, 'Bot Chat')
+    assert.equal(remoteMain._lineage_root_id, 'hb-root')
+    assert.equal(remoteMain.model, 'google/gemini-4-neon')
+    assert.equal(remoteWrenMain.profile, 'wren')
+  })
+
+  test('collectMainChats never dials ssh, cloud, unknown, non-active local or unlisted remote connections', async () => {
+    const harbor = { connectionId: 'harbor', connectionKind: 'remote', connectionLabel: 'Harbor', profile: 'atlas', targetProfile: 'atlas' }
+    const offline = { connectionId: 'offline', connectionKind: 'remote', connectionLabel: 'Offline', profile: 'atlas', targetProfile: 'atlas' }
+    const sshAgent = { connectionId: 'tunnel', connectionKind: 'ssh', connectionLabel: 'Tunnel', profile: 'moss' }
+    const cloudAgent = { connectionId: 'cloudbox', connectionKind: 'cloud', connectionLabel: 'Cloud', profile: 'kelp' }
+    const unknownAgent = { connectionId: 'mystery', connectionLabel: 'Mystery', profile: 'echo' }
+    const api = fakeApi({
+      agents: [LOCAL, harbor, offline, sshAgent, cloudAgent, unknownAgent],
+      pages: {
+        'local:atlas': [{ id: 'l1' }],
+        'harbor:atlas': [{ id: 'h1' }],
+        'tunnel:moss': [{ id: 's1' }],
+        'cloudbox:kelp': [{ id: 'c1' }],
+        'mystery:echo': [{ id: 'u1' }]
+      },
+      failures: { 'offline:atlas': 'unreachable' }
+    })
+    // Make harbor active so local is non-active and must not be dialed via requestProfile.
+    api.state = { connectionId: { get: () => 'harbor' } }
+    const requested = []
+    api.request = async method =>
+      method === 'profiles.list'
+        ? { profiles: [{ name: 'atlas', canonical_session: { id: 'h-main', resolved_id: 'h-main', message_count: 5 } }] }
+        : {}
+    api.requestProfile = async route => {
+      requested.push(route.connectionId)
+      throw new Error(`must not dial ${route.connectionId}`)
+    }
+
+    const { rows } = await collectSessions(api, NOW)
+    assert.deepEqual(requested, [])
+    assert.equal(rows.some(r => r.connection_id === 'harbor' && r.id === 'h-main'), true)
+  })
+
+  test('a failing remote profiles.list leaves active and other remote main chats intact', async () => {
+    const harbor = { connectionId: 'harbor', connectionKind: 'remote', connectionLabel: 'Harbor', profile: 'atlas', targetProfile: 'atlas' }
+    const studio = { connectionId: 'studio', connectionKind: 'remote', connectionLabel: 'Studio', profile: 'wren', targetProfile: 'wren' }
+    const api = fakeApi({
+      agents: [LOCAL, harbor, studio],
+      pages: { 'local:atlas': [{ id: 'l1' }], 'harbor:atlas': [{ id: 'h1' }], 'studio:wren': [{ id: 's1' }] }
+    })
+    api.state = { connectionId: { get: () => 'local' } }
+    api.request = async method => (method === 'profiles.list' ? profilesList : {})
+    api.requestProfile = async route => {
+      if (route.connectionId === 'harbor') throw new Error('timed out')
+      return { profiles: [{ name: 'wren', canonical_session: { id: 'st-main', resolved_id: 'st-main', message_count: 4 } }] }
+    }
+
+    const { rows } = await collectSessions(api, NOW)
+    assert.equal(rows.some(r => r.connection_id === 'local' && r.id === 'bc-tip'), true)
+    assert.equal(rows.some(r => r.connection_id === 'studio' && r.id === 'st-main'), true)
+    assert.equal(rows.some(r => r.connection_id === 'harbor' && r.id === 'h1'), true)
+  })
+
+  test('active source keeps canonical main chat from profiles.list when its persisted listing fails', async () => {
+    const api = fakeApi({
+      agents: [LOCAL],
+      failures: { 'local:atlas': 'store unavailable' }
+    })
+    api.state = { connectionId: { get: () => 'local' } }
+    api.request = async method =>
+      method === 'profiles.list'
+        ? { profiles: [{ name: 'atlas', canonical_session: { id: 'active-main', resolved_id: 'active-main', title: 'Bot Chat', message_count: 4, last_active: NOW - 10 } }] }
+        : {}
+
+    const { rows, unavailable } = await collectSessions(api, NOW)
+    const main = rows.find(r => r.id === 'active-main')
+    assert.ok(main, 'canonical main chat is kept even when listPersistedSessions threw')
+    assert.equal(main.connection_id, 'local')
+    assert.equal(main.profile, 'atlas')
+    assert.equal(main.title, 'Bot Chat')
+    assert.equal(main.hidden, true)
+    assert.equal(unavailable.length, 1, 'listing warning is still reported')
+    assert.equal(unavailable[0].connectionId, 'local')
+    assert.equal(unavailable[0].reason, 'unreachable')
+  })
 })
 
 describe('projectProfiles', () => {

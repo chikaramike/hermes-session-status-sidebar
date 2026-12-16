@@ -271,3 +271,27 @@ test('the pane tab shows an inbox icon like core tabs', async () => {
   assert.equal(lead.props.name, 'inbox')
   for (const dispose of calls.dispose) dispose()
 })
+
+test('openOwnerFor keeps the socket owner from gatewayProfile when focus moves to a remote-only profile', async () => {
+  const { host, queryClient } = await import('@hermes/plugin-sdk')
+  const savedState = host.state
+  const savedData = queryClient.getQueryData(SESSIONS_KEY)
+  host.state = {
+    ...host.state,
+    connectionId: { get: () => 'local' },
+    gatewayProfile: { get: () => 'atlas' },
+    profile: { get: () => 'remote-only' }
+  }
+  queryClient.setQueryData(SESSIONS_KEY, OPEN_ATLAS)
+
+  try {
+    const { ctx, calls } = fakeCtx()
+    const store = plugin.register(ctx)
+    calls.onEvent[0].listener({ type: 'error', session_id: 'rt-open', connectionId: 'local', profile: 'atlas' })
+    assert.deepEqual([...store.errored.get()], ['agent:local:atlas\nrt-open'])
+    for (const dispose of calls.dispose) dispose()
+  } finally {
+    host.state = savedState
+    queryClient.setQueryData(SESSIONS_KEY, savedData)
+  }
+})

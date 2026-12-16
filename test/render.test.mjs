@@ -21,9 +21,9 @@ const OWNERS = {
   }
 }
 
-function setup() {
+function setup(initialStorage = {}) {
   const calls = { register: [], dispose: [] }
-  const storage = new Map()
+  const storage = new Map(Object.entries(initialStorage))
   const ctx = {
     register: c => (calls.register.push(c), () => undefined),
     onEvent: () => () => undefined,
@@ -36,6 +36,36 @@ function setup() {
   const pane = calls.register.find(c => c.area === 'panes')
 
   return { store, pane, dispose: () => calls.dispose.forEach(fn => fn()) }
+}
+
+/** Find the first rendered element matching a stub component name. */
+function findComponent(node, name) {
+  if (node == null || typeof node !== 'object') {
+    return null
+  }
+
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = findComponent(child, name)
+      if (found) return found
+    }
+    return null
+  }
+
+  const { type, props = {} } = node
+
+  if (typeof type === 'function' && type.name === name) {
+    return node
+  }
+
+  if (typeof type === 'function' && /^[A-Z]/.test(type.name) && !type.name.startsWith('Stub')) {
+    const rendered = type(props)
+    if (rendered !== null) {
+      return findComponent(rendered, name)
+    }
+  }
+
+  return findComponent(props.children, name)
 }
 
 /** Render to a flat list of text and element names; throws on any component error. */
@@ -100,6 +130,21 @@ describe('panel render', () => {
     assert.ok(text.includes('loading'))
     assert.ok(text.includes('<SegmentedControl>'))
     dispose()
+  })
+
+  test('tab order is Sessions, Projects, Agents with Sessions selected by default and saved prefs preserved', () => {
+    const fresh = setup()
+    const control = findComponent(fresh.pane.render(), 'SegmentedControl')
+    assert.ok(control)
+    assert.deepEqual(control.props.options.map(o => o.id), ['sessions', 'projects', 'agents'])
+    assert.equal(control.props.value, 'sessions')
+    fresh.dispose()
+
+    const saved = setup({ 'prefs.v1': { mode: 'agents', buckets: null, needsYouOnly: false, readLocal: false } })
+    const savedControl = findComponent(saved.pane.render(), 'SegmentedControl')
+    assert.deepEqual(savedControl.props.options.map(o => o.id), ['sessions', 'projects', 'agents'])
+    assert.equal(savedControl.props.value, 'agents')
+    saved.dispose()
   })
 
   test('error state offers a retry', () => {

@@ -130,17 +130,38 @@ describe('targeted cache patching', () => {
     assert.deepEqual(client.getQueryData(SESSIONS_KEY).rows.map(r => r.id).sort(), ['w-new', 'w1'])
   })
 
-  test('refreshOwnerList hands patched rows to reconcileRead so backend read watermarks clear unseen state', async () => {
-    const client = cacheClient({ rows: [row('w1', HARBOR)], agents: OWNERS, unavailable: [] })
+  test('refreshOwnerList hands only freshly fetched owner rows and pre-fetch sequence to reconcileRead', async () => {
+    const atlasRow = { ...row('a1', ATLAS), last_active: 100, last_read_at: 120, unread: false }
+    const harborMain = { ...row('m1', HARBOR), title: 'Bot Chat', hidden: true, last_active: 100, last_read_at: 120, unread: false }
+    const client = cacheClient({ rows: [atlasRow, row('w1', HARBOR), harborMain], agents: OWNERS, unavailable: [] })
     const reconciled = []
+    let seq = 0
+    let resolveList
     const api = {
-      listPersistedSessions: async () => ({
-        sessions: [{ id: 'w1', message_count: 2, last_active: 100, last_read_at: 150, unread: false }]
-      })
+      listPersistedSessions: () =>
+        new Promise(resolve => {
+          resolveList = resolve
+        })
     }
-    assert.equal(await refreshOwnerList(api, client, HARBOR.key, { reconcileRead: rows => reconciled.push(rows) }), true)
+
+    const pending = refreshOwnerList(api, client, HARBOR.key, {
+      beginFetch: () => ++seq,
+      reconcileRead: (rows, fetchSeq) => reconciled.push({ rows, fetchSeq })
+    })
+
+    // Simulate a completion observed while the list fetch is in flight.
+    const completionSeq = ++seq
+    assert.equal(completionSeq, 2)
+
+    resolveList({ sessions: [{ id: 'w1', message_count: 2, last_active: 100, last_read_at: 150, unread: false }] })
+    assert.equal(await pending, true)
     assert.equal(reconciled.length, 1)
-    assert.equal(reconciled[0][0].last_read_at, 150)
+    assert.equal(reconciled[0].fetchSeq, 1, 'fetchSeq was captured before listPersistedSessions resolved')
+    assert.deepEqual(
+      reconciled[0].rows.map(r => `${r.connection_id}:${r.profile}:${r.id}`),
+      ['harbor:wren:w1'],
+      'other owners cached rows and cached main chats are excluded from reconciliation'
+    )
   })
 
   test('a failing, malformed or degraded targeted fetch leaves rows intact and creates no Idle or Unread', async () => {

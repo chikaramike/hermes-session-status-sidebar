@@ -6,6 +6,7 @@ import {
   collectLive,
   focusKey,
   invalidationFor,
+  isReadOnBackend,
   listableRows,
   nextErrored,
   nextUnseen,
@@ -14,6 +15,7 @@ import {
   ownerOfKey,
   parseActiveList,
   pollInterval,
+  reconcileUnseenWithRows,
   rowKey,
   scopedKey,
   sortRows,
@@ -348,6 +350,51 @@ describe('unread versus busy', () => {
 
   test('the stored unread flag is a stored fact and holds without coverage', () => {
     assert.equal(statusBucket(row('x', 'wren', 'local', { unread: true }), buildLive(undefined, new Set(), {})), 'unread')
+  })
+
+  test('isReadOnBackend honors positive last_read_at at or after activity and ignores null/0/unread', () => {
+    assert.equal(isReadOnBackend(row('a', 'atlas', 'local', { last_active: 100, last_read_at: 120, unread: false })), true)
+    assert.equal(isReadOnBackend(row('a', 'atlas', 'local', { last_active: 100, last_read_at: 100, unread: false })), true)
+    assert.equal(isReadOnBackend(row('a', 'atlas', 'local', { last_active: undefined, started_at: 80, last_read_at: 90 })), true)
+    assert.equal(isReadOnBackend(row('a', 'atlas', 'local', { last_active: 100, last_read_at: 99, unread: false })), false)
+    assert.equal(isReadOnBackend(row('a', 'atlas', 'local', { last_active: 100, last_read_at: null, unread: false })), false)
+    assert.equal(isReadOnBackend(row('a', 'atlas', 'local', { last_active: 100, last_read_at: 0, unread: false })), false)
+    assert.equal(isReadOnBackend(row('a', 'atlas', 'local', { last_active: 100, last_read_at: 200, unread: true })), false)
+    assert.equal(isReadOnBackend(row('a', 'atlas', 'local', { last_active: 100 })), false)
+  })
+
+  test('reconcileUnseenWithRows clears backend-read marks with freshness checks, while statusBucket keeps unseen visible until reconciled', () => {
+    const active = P({ sessions: [] }, ATLAS)
+    const unseen = new Set([K('read-chat'), K('untracked-chat'), K('tip', 'atlas'), K('root', 'atlas'), K('read-chat', 'wren')])
+    const readRow = row('read-chat', 'atlas', 'local', { last_active: 100, last_read_at: 120, unread: false })
+    const untrackedRow = row('untracked-chat', 'atlas', 'local', { last_active: 100, last_read_at: null, unread: false })
+    const compressedReadRow = row('tip', 'atlas', 'local', {
+      last_active: 100,
+      last_read_at: 120,
+      unread: false,
+      _lineage_root_id: 'root',
+      _lineage_ids: ['root', 'tip']
+    })
+
+    // A stale cached row's old read watermark must not hide a newly observed unseen mark in statusBucket.
+    const live = buildLive(active, new Set(), {}, unseen)
+    assert.equal(statusBucket(readRow, live), 'unread')
+    assert.equal(statusBucket(untrackedRow, live), 'unread')
+
+    // Reconcile drops read-chat and both lineage alias keys for atlas, keeping untracked and wren's same-id chat.
+    const pruned = reconcileUnseenWithRows(unseen, [readRow, untrackedRow, compressedReadRow])
+    assert.deepEqual([...pruned].sort(), [K('untracked-chat'), K('read-chat', 'wren')])
+    assert.equal(statusBucket(readRow, buildLive(active, new Set(), {}, pruned)), 'idle')
+
+    // Freshness guard: a stale baseline (same last_read_at) or pre-completion fetchSeq cannot clear a newer unseen mark.
+    const meta = new Map([[K('read-chat'), { seq: 5, baseline: 120 }]])
+    assert.equal(reconcileUnseenWithRows(new Set([K('read-chat')]), [readRow], { fetchSeq: 6, meta }).has(K('read-chat')), true)
+    const newerReadRow = row('read-chat', 'atlas', 'local', { last_active: 150, last_read_at: 160, unread: false })
+    assert.equal(reconcileUnseenWithRows(new Set([K('read-chat')]), [newerReadRow], { fetchSeq: 4, meta }).has(K('read-chat')), true)
+    assert.equal(reconcileUnseenWithRows(new Set([K('read-chat')]), [newerReadRow], { fetchSeq: 6, meta }).has(K('read-chat')), false)
+
+    // Unchanged returns the same Set reference.
+    assert.equal(reconcileUnseenWithRows(pruned, [untrackedRow]), pruned)
   })
 })
 

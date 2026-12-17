@@ -257,8 +257,141 @@ test('unseen chats persist, come from live edges and finished turns, and clear o
   calls.onEvent[0].listener({ type: 'message.complete', session_id: 'rt-c', connectionId: 'studio', profile: 'default' })
   assert.equal(store.unseen.get().has(k('c')), false)
 
+  // Reconciling against backend read watermarks drops read chats and persists the change.
+  store.reconcileRead([
+    { id: 'b', profile: 'atlas', connection_id: 'local', last_active: 100, last_read_at: 120, unread: false },
+    { id: 'old', profile: 'atlas', connection_id: 'local', last_active: 100, last_read_at: null, unread: false }
+  ])
+  assert.deepEqual([...store.unseen.get()], [k('old')])
+  assert.deepEqual(storage.get('unseen.v2'), [k('old')])
+
+  // Clear all locally tracked unseen marks persists an empty list.
+  store.clearAllSeen()
+  assert.equal(store.unseen.get().size, 0)
+  assert.deepEqual(storage.get('unseen.v2'), [])
+
   for (const dispose of calls.dispose) dispose()
 }))
+
+test('clearAllSeen and clearSeen prevent a pending idle poll from restoring marks, and stale reads never erase newer completions', () =>
+  withOpenAtlas(async () => {
+    const { ctx, calls } = fakeCtx()
+    const k = (id, profile = 'atlas') => `local\n${profile}\n${id}`
+    const live = (working, map = {}) => ({
+      byRuntime: map,
+      waiting: new Set(),
+      working: new Set(working),
+      covered: new Set(['agent:local:atlas']),
+      failed: new Map()
+    })
+    const store = plugin.register(ctx)
+    const map2 = { 'rt-a': k('a'), 'rt-b': k('b') }
+
+    // message.complete -> clearAllSeen -> idle poll must not restore the cleared mark,
+    // while keeping other still-working chats and future turns tracked.
+    store.observeLive(live([k('a'), k('b')], map2), 'other')
+    calls.onEvent[0].listener({ type: 'message.complete', session_id: 'rt-a' })
+    assert.deepEqual([...store.unseen.get()], [k('a')])
+    store.clearAllSeen()
+    assert.equal(store.unseen.get().size, 0)
+    // Next poll: 'a' is now idle and 'b' is still working -> 'a' must NOT reappear.
+    store.observeLive(live([k('b')], map2), 'other')
+    assert.equal(store.unseen.get().size, 0)
+    // Next poll: 'b' finishes -> 'b' becomes unseen.
+    store.observeLive(live([], map2), 'other')
+    assert.deepEqual([...store.unseen.get()], [k('b')])
+    // Later turn on 'a' still tracks normally.
+    store.observeLive(live([k('a')], map2), 'other')
+    store.observeLive(live([], map2), 'other')
+    assert.deepEqual([...store.unseen.get()].sort(), [k('a'), k('b')])
+
+    // In-flight / stale-watermark fetches cannot erase a newer completion; only a
+    // newer fetch with an advanced last_read_at watermark clears it.
+    const oldRow = { id: 'a', profile: 'atlas', connection_id: 'local', last_active: 100, last_read_at: 120, unread: false }
+    store.clearAllSeen()
+    store.observeLive(live([k('a')], map2), 'other')
+    const preCompletionFetch = store.beginFetch()
+    store.markFinished('rt-a', 'other', 'agent:local:atlas', [oldRow])
+    assert.deepEqual([...store.unseen.get()], [k('a')])
+    // Stale fetch from before completion with newer watermark still cannot clear it.
+    const newerReadRow = { id: 'a', profile: 'atlas', connection_id: 'local', last_active: 150, last_read_at: 160, unread: false }
+    store.reconcileRead([newerReadRow], preCompletionFetch)
+    assert.deepEqual([...store.unseen.get()], [k('a')])
+    // Newer fetch whose last_read_at did not advance past baseline (120) cannot clear it.
+    const sameWatermarkFetch = store.beginFetch()
+    store.reconcileRead([oldRow], sameWatermarkFetch)
+    assert.deepEqual([...store.unseen.get()], [k('a')])
+    // Newer fetch with advanced last_read_at (160 > 120) clears it.
+    const readFetch = store.beginFetch()
+    store.reconcileRead([newerReadRow], readFetch)
+    assert.equal(store.unseen.get().size, 0)
+
+    for (const dispose of calls.dispose) dispose()
+  }))
+
+test('the next-chat command reconciles after live observation and even when live read fails', async () => {
+  const { host, queryClient } = await import('@hermes/plugin-sdk')
+  const saved = { ...host }
+  const opened = []
+  const notes = []
+  let rows = [
+    { id: 'read-on-mobile', message_count: 3, last_active: 150, last_read_at: 160, unread: false, source: 'desktop' },
+    { id: 'still-unseen', message_count: 3, last_active: 80, last_read_at: null, unread: false, source: 'desktop' }
+  ]
+  let activeAnswer = async method => (method === 'session.active_list' ? { sessions: [] } : {})
+
+  Object.assign(host, {
+    agents: async () => ({ agents: [{ connectionId: 'local', connectionKind: 'local', profile: 'atlas' }] }),
+    listPersistedSessions: async () => ({ sessions: rows }),
+    request: (method, params) => activeAnswer(method, params),
+    state: { ...host.state, profile: { get: () => 'atlas' }, connectionId: { get: () => 'local' } },
+    openSession: async (id, options) => opened.push([id, options]),
+    notify: note => notes.push(note)
+  })
+
+  try {
+    queryClient.clear()
+    const { ctx, calls, storage } = fakeCtx()
+    storage.set('unseen.v2', ['local\natlas\nstill-unseen'])
+    const store = plugin.register(ctx)
+    const run = calls.register.find(c => c.area === 'palette').data.run
+
+    // Previous poll saw read-on-mobile working (when its cached last_read_at was 120).
+    queryClient.setQueryData(SESSIONS_KEY, {
+      agents: { 'agent:local:atlas': { key: 'agent:local:atlas', connectionId: 'local', profile: 'atlas', backendProfile: 'atlas', route: null } },
+      rows: [{ id: 'read-on-mobile', profile: 'atlas', connection_id: 'local', message_count: 2, last_active: 100, last_read_at: 120, unread: false }]
+    })
+    store.observeLive(
+      { byRuntime: { 'rt-m': 'local\natlas\nread-on-mobile' }, waiting: new Set(), working: new Set(['local\natlas\nread-on-mobile']), covered: new Set(['agent:local:atlas']), failed: new Map() },
+      'other'
+    )
+
+    // Next-chat refreshes rows (last_read_at advanced to 160) and live (now idle).
+    // Reconciling after fetchLive clears the transition mark instead of leaving it persisted.
+    run()
+    await new Promise(resolve => setTimeout(resolve, 25))
+    assert.deepEqual(opened.map(([id]) => id), ['still-unseen'])
+    assert.deepEqual([...store.unseen.get()], ['local\natlas\nstill-unseen'])
+    assert.deepEqual(notes, [])
+
+    // Even if live read fails, reconciliation still clears a chat now read on the backend.
+    rows = [
+      { id: 'read-on-mobile', message_count: 3, last_active: 150, last_read_at: 160, unread: false, source: 'desktop' },
+      { id: 'still-unseen', message_count: 3, last_active: 80, last_read_at: 200, unread: false, source: 'desktop' }
+    ]
+    activeAnswer = async () => {
+      throw new Error('live offline')
+    }
+    run()
+    await new Promise(resolve => setTimeout(resolve, 25))
+    assert.equal(store.unseen.get().size, 0)
+    assert.deepEqual(notes.map(n => n.kind), ['info'])
+
+    for (const dispose of calls.dispose) dispose()
+  } finally {
+    Object.assign(host, saved)
+  }
+})
 
 test('the pane tab shows an inbox icon like core tabs', async () => {
   const { Codicon } = await import('@hermes/plugin-sdk')

@@ -94,6 +94,9 @@ export function statusBucket(row, live) {
 
   // A turn the plugin saw finish on a read owner while you were elsewhere.
   // It waits until busy clears, so it turns Unread with core's green dot.
+  // Backend read watermarks clear unseen through `reconcileUnseenWithRows` on
+  // fresh list fetches rather than here, so a stale cached row can never hide
+  // a newer completion before its own list refreshes.
   if (has(state.unseen, key) && !has(state.busy, key)) {
     return 'unread'
   }
@@ -116,6 +119,29 @@ export function activityTime(row) {
   const value = Number(row.last_active ?? row.started_at ?? 0)
 
   return Number.isFinite(value) ? value : 0
+}
+
+/** Numeric positive backend read watermark (`last_read_at`), else 0. */
+function readWatermark(row) {
+  const value = Number(row?.last_read_at)
+
+  return Number.isFinite(value) && value > 0 ? value : 0
+}
+
+/**
+ * True when the backend's `last_read_at` watermark proves this chat was
+ * marked read at or after its latest activity (`last_read_at > 0` and
+ * `row.unread !== true`). A missing/null watermark ("never tracked") or `0`
+ * (explicitly marked unread) proves nothing and returns false.
+ */
+export function isReadOnBackend(row) {
+  if (!row || row.unread === true) {
+    return false
+  }
+
+  const lastRead = readWatermark(row)
+
+  return lastRead > 0 && lastRead >= activityTime(row)
 }
 
 /** Most urgent first; equal rank by latest activity, then id for a stable order. */
@@ -1239,6 +1265,104 @@ export function nextUnseen(unseen, previousActive, active, focusedKey) {
   return next.size === unseen.size && [...next].every(key => unseen.has(key)) ? unseen : next
 }
 
+/** Latest known `last_read_at` watermark for `key` (or any lineage alias) in `rows`, else 0. */
+function rowReadWatermark(rows, key) {
+  if (!Array.isArray(rows) || !key) {
+    return 0
+  }
+
+  for (const row of rows) {
+    if (rowKey(row) === key) {
+      return readWatermark(row)
+    }
+
+    for (const id of rowAliases(row)) {
+      if (scopedKey(row.connection_id, row.profile, id) === key) {
+        return readWatermark(row)
+      }
+    }
+  }
+
+  return 0
+}
+
+/**
+ * Return `active` with `keys` removed from `active.working` (leaving every
+ * other field and still-working chat intact), so a manually cleared or already
+ * event-observed completion is not re-added by the next idle live poll.
+ */
+function dropWorkingKeys(active, keys) {
+  if (!active?.working?.size || !keys?.size) {
+    return active
+  }
+
+  let next = null
+
+  for (const key of keys) {
+    if (active.working.has(key)) {
+      next ??= new Set(active.working)
+      next.delete(key)
+    }
+  }
+
+  return next ? { ...active, working: next } : active
+}
+
+/**
+ * Drop plugin-tracked unseen keys whose freshly fetched persisted row proves
+ * the chat was read on the backend (for example on Hermes Mobile or another
+ * Desktop window). Clears both the row's key and any compression lineage alias
+ * keys for the same owner, since the backend stamps `last_read_at` across the
+ * lineage.
+ *
+ * When `options.meta` / `options.fetchSeq` are supplied, a mark is only
+ * cleared if the list read started after that mark was recorded (`fetchSeq > seq`)
+ * AND the row's `last_read_at` strictly exceeds the watermark already present
+ * when that completion was observed (`readWatermark(row) > baseline`). That
+ * prevents stale cached rows or in-flight snapshots from erasing a newer
+ * completion. Returns the same Set when nothing changed.
+ */
+export function reconcileUnseenWithRows(unseen, rows, options) {
+  if (!unseen || unseen.size === 0 || !Array.isArray(rows) || rows.length === 0) {
+    return unseen
+  }
+
+  const fetchSeq = options?.fetchSeq
+  const meta = options?.meta
+  let next = null
+
+  for (const row of rows) {
+    if (!isReadOnBackend(row)) {
+      continue
+    }
+
+    const lastRead = readWatermark(row)
+
+    for (const id of rowAliases(row)) {
+      const key = scopedKey(row.connection_id, row.profile, id)
+
+      if (!(next ?? unseen).has(key)) {
+        continue
+      }
+
+      const info = meta?.get(key)
+
+      if (info && lastRead <= info.baseline) {
+        continue
+      }
+
+      if (fetchSeq != null && info && fetchSeq <= info.seq) {
+        continue
+      }
+
+      next ??= new Set(unseen)
+      next.delete(key)
+    }
+  }
+
+  return next ?? unseen
+}
+
 /** Poll the live list faster while something is working or waiting. */
 export function pollInterval(active) {
   return active && (active.waiting.size > 0 || active.working.size > 0) ? 5000 : 15000
@@ -1330,6 +1454,11 @@ export function mayRefreshOwnerList(owner, openOwner, readLocal = false) {
   return owner.kind === 'remote' || (owner.kind === 'local' && readLocal === true)
 }
 
+/** Stamp freshly fetched persisted rows with their owner's connection and profile fields. */
+function stampOwnerRows(owner, sessions) {
+  return sessions.map(row => ({ ...row, connection_id: owner.connectionId, profile: owner.profile, backend_profile: owner.backendProfile }))
+}
+
 /**
  * Replace one owner's listed rows with a fresh page, keeping every other
  * owner's rows and this owner's main chat (main chats come from
@@ -1337,7 +1466,7 @@ export function mayRefreshOwnerList(owner, openOwner, readLocal = false) {
  */
 export function patchOwnerRows(data, owner, sessions) {
   const mine = row => agentKey(row.connection_id || 'local', row.profile) === owner.key
-  const fresh = sessions.map(row => ({ ...row, connection_id: owner.connectionId, profile: owner.profile, backend_profile: owner.backendProfile }))
+  const fresh = stampOwnerRows(owner, sessions)
   const ids = new Set(fresh.map(row => row.id))
   const mains = (data.rows ?? []).filter(row => mine(row) && row.hidden === true && !ids.has(row.id))
 
@@ -1526,6 +1655,8 @@ function createStore(ctx) {
   const errored = atom(new Set())
   const savedUnseen = ctx.storage.get(UNSEEN_KEY, [])
   const unseen = atom(new Set(Array.isArray(savedUnseen) ? savedUnseen.filter(key => typeof key === 'string' && key.split('\n').length === 3) : []))
+  const unseenMeta = new Map()
+  let clock = 0
   let lastActive = null
 
   const setUnseen = next => {
@@ -1540,17 +1671,44 @@ function createStore(ctx) {
     collapsed,
     errored,
     unseen,
+    /** Capture a monotonic sequence before starting a persisted list read. */
+    beginFetch() {
+      return ++clock
+    },
     /** Feed each live poll: chats that stopped working while you were elsewhere become unseen. */
-    observeLive(active, focusedKey) {
-      setUnseen(nextUnseen(unseen.get(), lastActive, active, focusedKey))
+    observeLive(active, focusedKey, options) {
+      const previous = unseen.get()
+      const next = nextUnseen(previous, lastActive, active, focusedKey)
+
+      for (const key of previous) {
+        if (!next.has(key)) {
+          unseenMeta.delete(key)
+        }
+      }
+
+      for (const key of next) {
+        if (!previous.has(key)) {
+          const seq = options?.fetchSeq != null ? options.fetchSeq - 1 : ++clock
+          unseenMeta.set(key, { seq, baseline: rowReadWatermark(options?.baselineRows, key) })
+        }
+      }
+
+      setUnseen(next)
       lastActive = active
     },
     /** A finished turn (message.complete) from `ownerKey`'s gateway for a chat you are not in. */
-    markFinished(runtimeId, focusedKey, ownerKey) {
+    markFinished(runtimeId, focusedKey, ownerKey, baselineRows) {
       const key = lastActive?.byRuntime?.[runtimeId]
 
-      if (key && (!ownerKey || ownerOfKey(key) === ownerKey) && key !== focusedKey && !unseen.get().has(key)) {
-        setUnseen(new Set(unseen.get()).add(key))
+      if (key && (!ownerKey || ownerOfKey(key) === ownerKey)) {
+        // Drop from lastActive.working so a pending idle poll will not re-add
+        // this same completion after it is focused or manually cleared.
+        lastActive = dropWorkingKeys(lastActive, new Set([key]))
+
+        if (key !== focusedKey && !unseen.get().has(key)) {
+          unseenMeta.set(key, { seq: ++clock, baseline: rowReadWatermark(baselineRows, key) })
+          setUnseen(new Set(unseen.get()).add(key))
+        }
       }
     },
     /**
@@ -1567,9 +1725,40 @@ function createStore(ctx) {
       }
 
       if (target) {
+        unseenMeta.delete(target)
+        lastActive = dropWorkingKeys(lastActive, new Set([target]))
         const next = new Set(unseen.get())
         next.delete(target)
         setUnseen(next)
+      }
+    },
+    /** Drop locally tracked unseen marks for freshly fetched chats the backend already marks read. */
+    reconcileRead(rows, fetchSeq) {
+      const previous = unseen.get()
+      const next = reconcileUnseenWithRows(previous, rows, { fetchSeq, meta: unseenMeta })
+
+      if (next !== previous) {
+        const removed = new Set()
+
+        for (const key of previous) {
+          if (!next.has(key)) {
+            removed.add(key)
+            unseenMeta.delete(key)
+          }
+        }
+
+        lastActive = dropWorkingKeys(lastActive, removed)
+        setUnseen(next)
+      }
+    },
+    /** Clear every locally tracked unseen mark (client-side only; never writes the gateway). */
+    clearAllSeen() {
+      const previous = unseen.get()
+
+      if (previous.size > 0) {
+        lastActive = dropWorkingKeys(lastActive, previous)
+        unseenMeta.clear()
+        setUnseen(new Set())
       }
     },
     setPrefs(patch) {
@@ -1631,6 +1820,8 @@ const EN = {
   menu: {
     open: 'Open',
     openTab: 'Open in new tab',
+    markRead: 'Mark as read',
+    clearUnread: 'Clear unread',
     color: 'Color',
     colorClear: 'No color'
   },
@@ -1689,6 +1880,8 @@ const JA = {
   menu: {
     open: '開く',
     openTab: '新しいタブで開く',
+    markRead: '既読にする',
+    clearUnread: '未読をクリア',
     color: '色',
     colorClear: '色なし'
   },
@@ -1801,6 +1994,8 @@ export async function refreshOwnerList(api, client, ownerKey, options) {
     return false
   }
 
+  const fetchSeq = options?.beginFetch?.()
+  const beforeRows = client.getQueryData(SESSIONS_KEY)?.rows
   let page
 
   try {
@@ -1821,6 +2016,7 @@ export async function refreshOwnerList(api, client, ownerKey, options) {
   }
 
   let patched = patchOwnerRows(latest, current, page.sessions)
+  let finalOwner = current
 
   if (options?.syncLive && hasNewVisibleRows(latest, patched)) {
     const readLive = data => {
@@ -1849,6 +2045,7 @@ export async function refreshOwnerList(api, client, ownerKey, options) {
     }
 
     patched = patchOwnerRows(fresh, freshOwner, page.sessions)
+    finalOwner = freshOwner
 
     // If another owner's list changed while we awaited, re-read once against the
     // final rows so cross-owner attribution and ambiguity reflect both updates.
@@ -1862,15 +2059,19 @@ export async function refreshOwnerList(api, client, ownerKey, options) {
       }
 
       patched = patchOwnerRows(fresh, freshOwner, page.sessions)
+      finalOwner = freshOwner
     }
 
     if (ownerLive) {
       const merged = mergeOwnerLive(client.getQueryData(LIVE_KEY), freshOwner.key, ownerLive)
-      options.observeLive?.(merged, patched)
+      options.observeLive?.(merged, patched, { baselineRows: beforeRows, fetchSeq })
       client.setQueryData(LIVE_KEY, merged)
     }
   }
 
+  // Reconcile only this owner's freshly read rows (never other owners' cached
+  // rows or cached main chats) against the pre-read sequence.
+  options?.reconcileRead?.(stampOwnerRows(finalOwner, page.sessions), fetchSeq)
   client.setQueryData(SESSIONS_KEY, patched)
 
   return true
@@ -1886,11 +2087,16 @@ function useSessions(store) {
     queryKey: SESSIONS_KEY,
     queryFn: async () => {
       const previous = queryClient.getQueryData(SESSIONS_KEY)
+      const fetchSeq = store?.beginFetch?.()
       const next = await loadSessions()
 
-      if (store && previous && queryClient.getQueryData(LIVE_KEY) && hasNewVisibleRows(previous, next)) {
-        const active = await fetchLive(store, next, false)
-        queryClient.setQueryData(LIVE_KEY, active)
+      try {
+        if (store && previous && queryClient.getQueryData(LIVE_KEY) && hasNewVisibleRows(previous, next)) {
+          const active = await fetchLive(store, next, false, { baselineRows: previous.rows, fetchSeq })
+          queryClient.setQueryData(LIVE_KEY, active)
+        }
+      } finally {
+        store?.reconcileRead?.(next?.rows, fetchSeq)
       }
 
       return next
@@ -1901,10 +2107,13 @@ function useSessions(store) {
 }
 
 /** The live query function: read the open gateway, then feed the unseen tracker. */
-async function fetchLive(store, sessions, retain = true) {
+async function fetchLive(store, sessions, retain = true, options) {
   const data = sessions ?? queryClient.getQueryData(SESSIONS_KEY)
   const active = await loadLiveFor(data, store.prefs.get(), retain)
-  store.observeLive(active, currentKeyFor(data))
+  store.observeLive(active, currentKeyFor(data), {
+    baselineRows: options?.baselineRows ?? data?.rows,
+    fetchSeq: options?.fetchSeq
+  })
 
   return active
 }
@@ -1955,7 +2164,7 @@ async function openRow(row, owner, event, t) {
   }
 }
 
-function StatusFilter({ prefs, store, t }) {
+function StatusFilter({ prefs, store, unseenCount = 0, t }) {
   const selected = new Set(prefs.buckets ?? STATUS_ORDER)
   const label = prefs.buckets == null ? t('filter.all') : t('filter.some', prefs.buckets.length, STATUS_ORDER.length)
 
@@ -1997,6 +2206,11 @@ function StatusFilter({ prefs, store, t }) {
             onSelect: () => store.setPrefs({ buckets: null }),
             children: t('filter.reset')
           }),
+          jsx(DropdownMenuItem, {
+            disabled: unseenCount === 0,
+            onSelect: () => store.clearAllSeen(),
+            children: t('menu.clearUnread')
+          }),
           jsx(DropdownMenuSeparator, {}),
           jsxs(DropdownMenuItem, {
             className: 'sss-filter-item sss-risk-item',
@@ -2018,7 +2232,7 @@ function StatusFilter({ prefs, store, t }) {
   })
 }
 
-function Header({ prefs, store, needsYou, urgent = 0, t }) {
+function Header({ prefs, store, needsYou, urgent = 0, unseenCount = 0, t }) {
   return jsxs('div', {
     className: 'sss-header',
     // No inner title: the tab already names the panel.
@@ -2032,7 +2246,7 @@ function Header({ prefs, store, needsYou, urgent = 0, t }) {
       jsxs('div', {
         className: 'sss-header-row',
         children: [
-          jsx(StatusFilter, { prefs, store, t }),
+          jsx(StatusFilter, { prefs, store, unseenCount, t }),
           // Clicking the count toggles "Needs you only". Amber only when something needs input or
           // errored; Unread alone stays neutral.
           needsYou > 0 &&
@@ -2067,7 +2281,18 @@ function Header({ prefs, store, needsYou, urgent = 0, t }) {
 }
 
 /**
+ * True when the row is Unread solely because of the plugin's own unseen
+ * tracking (not a backend-stored `row.unread` flag, which this read-only
+ * plugin never mutates on the gateway).
+ */
+export function canMarkRowRead(entry, unseen) {
+  return Boolean(entry && entry.bucket === 'unread' && !entry.row?.unread && has(unseen, rowKey(entry.row)))
+}
+
+/**
  * Which right-click actions a row offers. Open and Open in new tab always.
+ * Mark as read appears for plugin-tracked Unread rows only (client-side
+ * unseen state; never writes the gateway).
  * Color goes through the SDK's `host.sessions.setColor`, only for chats on
  * the window's own connection (the ones core's Chats sidebar lists). Core
  * keeps the color in its own client-side storage, so it stays after the
@@ -2075,22 +2300,34 @@ function Header({ prefs, store, needsYou, urgent = 0, t }) {
  * Pin is not offered: core mirrors pins to the gateway (sessions.pinned), a
  * session write. Archive, rename and delete have no SDK action.
  */
-export function rowMenuActions(row, activeConnectionId, sessionsApi) {
+export function rowMenuActions(row, activeConnectionId, sessionsApi, canMarkRead = false) {
   const local = (row.connection_id || 'local') === (activeConnectionId || 'local')
 
   return {
     open: true,
     openTab: true,
+    markRead: canMarkRead === true,
     color: local && Boolean(sessionsApi) && typeof sessionsApi.setColor === 'function'
   }
 }
 
-function RowMenu({ row, owner, t }) {
-  const actions = rowMenuActions(row, atomValue('connectionId'), host.sessions)
+function RowMenu({ entry, owner, store, unseen, t }) {
+  const { row } = entry
+  const actions = rowMenuActions(row, atomValue('connectionId'), host.sessions, canMarkRowRead(entry, unseen))
   const items = [
     jsx(ContextMenuItem, { onSelect: () => void openRow(row, owner, undefined, t), children: t('menu.open') }, 'open'),
     jsx(ContextMenuItem, { onSelect: () => void openRow(row, owner, { metaKey: true }, t), children: t('menu.openTab') }, 'tab')
   ]
+
+  if (actions.markRead) {
+    items.push(
+      jsx(
+        ContextMenuItem,
+        { onSelect: () => store?.clearSeen(rowKey(row), row.id), children: t('menu.markRead') },
+        'mark-read'
+      )
+    )
+  }
 
   if (actions.color) {
     items.push(jsx(ContextMenuSeparator, {}, 'sep'))
@@ -2119,9 +2356,12 @@ function RowMenu({ row, owner, t }) {
   return jsx(ContextMenuContent, { children: items })
 }
 
-function Row(props) {
+function Row({ store, unseen, ...props }) {
   return jsxs(ContextMenu, {
-    children: [jsx(ContextMenuTrigger, { asChild: true, children: jsx(RowBody, props) }), jsx(RowMenu, { row: props.entry.row, owner: props.owner, t: props.t })]
+    children: [
+      jsx(ContextMenuTrigger, { asChild: true, children: jsx(RowBody, props) }),
+      jsx(RowMenu, { entry: props.entry, owner: props.owner, store, unseen, t: props.t })
+    ]
   })
 }
 
@@ -2196,7 +2436,7 @@ function RowBody({ entry, owner, model, projectName, showAgent, showProject, cur
   })
 }
 
-function Group({ group, mode, owners, projectNames, liveModels, collapsed, store, currentKey, t }) {
+function Group({ group, mode, owners, projectNames, liveModels, collapsed, store, unseen, currentKey, t }) {
   const rows = group.entries.map(entry => {
     const key = rowKey(entry.row)
     const owner = owners[agentKey(entry.row.connection_id, entry.row.profile)]
@@ -2206,6 +2446,8 @@ function Group({ group, mode, owners, projectNames, liveModels, collapsed, store
       {
         entry,
         owner,
+        store,
+        unseen,
         model: mode === 'sessions' ? formatModelName(liveModels?.[key] || entry.row.model || owner?.model) : null,
         projectName: projectNames[entry.row.project_id] || null,
         showAgent: mode !== 'agents' || group.kind === 'messaging',
@@ -2278,7 +2520,7 @@ function Panel({ store }) {
     body = jsx('div', { className: 'sss-note', children: t('emptyFiltered') })
   } else {
     body = view.groups.map(group =>
-      jsx(Group, { group, mode: prefs.mode, owners, projectNames, liveModels: live.data?.models, collapsed, store, currentKey, t }, group.key)
+      jsx(Group, { group, mode: prefs.mode, owners, projectNames, liveModels: live.data?.models, collapsed, store, unseen, currentKey, t }, group.key)
     )
   }
 
@@ -2292,7 +2534,7 @@ function Panel({ store }) {
   return jsxs('div', {
     className: 'sss-panel',
     children: [
-      jsx(Header, { prefs, store, needsYou: view.needsYou, urgent: view.urgent, t }),
+      jsx(Header, { prefs, store, needsYou: view.needsYou, urgent: view.urgent, unseenCount: unseen.size, t }),
       jsx('div', { className: 'sss-body', children: body }),
       notes.length > 0 && jsx('div', { className: 'sss-footer', children: notes.map(note => jsx('div', { children: note }, note)) })
     ]
@@ -2312,13 +2554,19 @@ export function fetchFresh(client, queryKey, queryFn) {
 /** Palette command and keybind action: open the next chat that needs you. */
 export async function openNextNeedsYou(store, t, client = queryClient) {
   try {
+    const previous = client?.getQueryData?.(SESSIONS_KEY)
+    const fetchSeq = store.beginFetch?.()
     const sessions = await fetchFresh(client, SESSIONS_KEY, loadSessions)
     let active
 
     try {
-      active = await fetchFresh(client, LIVE_KEY, () => fetchLive(store, sessions, false))
+      active = await fetchFresh(client, LIVE_KEY, () =>
+        fetchLive(store, sessions, false, { baselineRows: previous?.rows, fetchSeq })
+      )
     } catch {
       active = undefined
+    } finally {
+      store.reconcileRead?.(sessions?.rows, fetchSeq)
     }
 
     const live = buildLive(active, store.errored.get(), host.state.busyBySession.get(), store.unseen.get())
@@ -2386,7 +2634,9 @@ export default {
           syncLive: true,
           openOwner: openOwnerFor,
           readLocal: () => store.prefs.get().readLocal === true,
-          observeLive: (active, data) => store.observeLive(active, currentKeyFor(data))
+          beginFetch: () => store.beginFetch(),
+          observeLive: (active, data, options) => store.observeLive(active, currentKeyFor(data), options),
+          reconcileRead: (rows, fetchSeq) => store.reconcileRead(rows, fetchSeq)
         }),
       (fn, ms) => ctx.setTimeout(fn, ms)
     )
@@ -2434,7 +2684,7 @@ export default {
 
       if (ownerKey !== null) {
         if (event.type === 'message.complete' && typeof event.session_id === 'string') {
-          store.markFinished(event.session_id, currentKeyFor(data), ownerKey || null)
+          store.markFinished(event.session_id, currentKeyFor(data), ownerKey || null, data?.rows)
         }
 
         const previous = store.errored.get()

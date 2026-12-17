@@ -796,11 +796,19 @@ export function parseActiveList(result, owner, options) {
   return live
 }
 
+const activeListParams = owner => {
+  const profile = owner?.backendProfile || owner?.profile
+
+  return profile ? { profile } : {}
+}
+
 /**
  * Live status from the open gateway only (`host.request` on the socket the
- * window already holds; it never dials another backend). Never throws: a
- * failed read is recorded in `failed`, and no owner is then covered. With no
- * open owner nothing is covered and nothing is asked.
+ * window already holds; it never dials another backend). Passes the open
+ * owner's backend profile so a shared-primary multiplexed gateway routes the
+ * read to that profile's authority rather than the socket's launch profile.
+ * Never throws: a failed read is recorded in `failed`, and no owner is then
+ * covered. With no open owner nothing is covered and nothing is asked.
  */
 export async function collectLive(api, owner, options) {
   if (!owner || typeof api.request !== 'function') {
@@ -808,7 +816,7 @@ export async function collectLive(api, owner, options) {
   }
 
   try {
-    return parseActiveList(await api.request('session.active_list', {}), owner, options)
+    return parseActiveList(await api.request('session.active_list', activeListParams(owner)), owner, options)
   } catch (error) {
     const live = emptyLive()
     live.failed.set(owner.key, errorText(error))
@@ -837,12 +845,6 @@ export function remoteLiveOwners(owners, openOwner, { readLocal = false } = {}) 
       owner.liveRoute &&
       owner.key !== openOwner?.key
   )
-}
-
-const activeListParams = owner => {
-  const profile = owner?.backendProfile || owner?.profile
-
-  return profile ? { profile } : {}
 }
 
 // Sockets held open for polled remote agents (owner key -> release). Without

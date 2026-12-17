@@ -94,7 +94,9 @@ export function statusBucket(row, live) {
 
   // A turn the plugin saw finish on a read owner while you were elsewhere.
   // It waits until busy clears, so it turns Unread with core's green dot.
-  if (has(state.unseen, key) && !has(state.busy, key)) {
+  // A backend read watermark at or after the row's latest activity supersedes
+  // the local unseen mark (for example when the chat was read on another device).
+  if (has(state.unseen, key) && !has(state.busy, key) && !isReadOnBackend(row)) {
     return 'unread'
   }
 
@@ -116,6 +118,22 @@ export function activityTime(row) {
   const value = Number(row.last_active ?? row.started_at ?? 0)
 
   return Number.isFinite(value) ? value : 0
+}
+
+/**
+ * True when the backend's `last_read_at` watermark proves this chat was
+ * marked read at or after its latest activity (`last_read_at > 0` and
+ * `row.unread !== true`). A missing/null watermark ("never tracked") or `0`
+ * (explicitly marked unread) proves nothing and returns false.
+ */
+export function isReadOnBackend(row) {
+  if (!row || row.unread === true) {
+    return false
+  }
+
+  const lastRead = Number(row.last_read_at)
+
+  return Number.isFinite(lastRead) && lastRead > 0 && lastRead >= activityTime(row)
 }
 
 /** Most urgent first; equal rank by latest activity, then id for a stable order. */
@@ -1237,6 +1255,38 @@ export function nextUnseen(unseen, previousActive, active, focusedKey) {
   return next.size === unseen.size && [...next].every(key => unseen.has(key)) ? unseen : next
 }
 
+/**
+ * Drop plugin-tracked unseen keys whose persisted row proves the chat was
+ * read on the backend (for example on Hermes Mobile or another Desktop
+ * window). Clears both the row's key and any compression lineage alias keys
+ * for the same owner, since the backend stamps `last_read_at` across the
+ * lineage. Returns the same Set when nothing changed.
+ */
+export function reconcileUnseenWithRows(unseen, rows) {
+  if (!unseen || unseen.size === 0 || !Array.isArray(rows) || rows.length === 0) {
+    return unseen
+  }
+
+  let next = null
+
+  for (const row of rows) {
+    if (!isReadOnBackend(row)) {
+      continue
+    }
+
+    for (const id of rowAliases(row)) {
+      const key = scopedKey(row.connection_id, row.profile, id)
+
+      if ((next ?? unseen).has(key)) {
+        next ??= new Set(unseen)
+        next.delete(key)
+      }
+    }
+  }
+
+  return next ?? unseen
+}
+
 /** Poll the live list faster while something is working or waiting. */
 export function pollInterval(active) {
   return active && (active.waiting.size > 0 || active.working.size > 0) ? 5000 : 15000
@@ -1570,6 +1620,16 @@ function createStore(ctx) {
         setUnseen(next)
       }
     },
+    /** Drop locally tracked unseen marks for chats the backend already marks read. */
+    reconcileRead(rows) {
+      setUnseen(reconcileUnseenWithRows(unseen.get(), rows))
+    },
+    /** Clear every locally tracked unseen mark (client-side only; never writes the gateway). */
+    clearAllSeen() {
+      if (unseen.get().size > 0) {
+        setUnseen(new Set())
+      }
+    },
     setPrefs(patch) {
       const before = prefs.get()
       const next = normalizePrefs({ ...before, ...patch })
@@ -1629,6 +1689,8 @@ const EN = {
   menu: {
     open: 'Open',
     openTab: 'Open in new tab',
+    markRead: 'Mark as read',
+    clearUnread: 'Clear unread',
     color: 'Color',
     colorClear: 'No color'
   },
@@ -1687,6 +1749,8 @@ const JA = {
   menu: {
     open: '開く',
     openTab: '新しいタブで開く',
+    markRead: '既読にする',
+    clearUnread: '未読をクリア',
     color: '色',
     colorClear: '色なし'
   },
@@ -1869,6 +1933,7 @@ export async function refreshOwnerList(api, client, ownerKey, options) {
     }
   }
 
+  options?.reconcileRead?.(patched.rows)
   client.setQueryData(SESSIONS_KEY, patched)
 
   return true
@@ -1885,6 +1950,7 @@ function useSessions(store) {
     queryFn: async () => {
       const previous = queryClient.getQueryData(SESSIONS_KEY)
       const next = await loadSessions()
+      store?.reconcileRead?.(next?.rows)
 
       if (store && previous && queryClient.getQueryData(LIVE_KEY) && hasNewVisibleRows(previous, next)) {
         const active = await fetchLive(store, next, false)
@@ -1953,7 +2019,7 @@ async function openRow(row, owner, event, t) {
   }
 }
 
-function StatusFilter({ prefs, store, t }) {
+function StatusFilter({ prefs, store, unseenCount = 0, t }) {
   const selected = new Set(prefs.buckets ?? STATUS_ORDER)
   const label = prefs.buckets == null ? t('filter.all') : t('filter.some', prefs.buckets.length, STATUS_ORDER.length)
 
@@ -1995,6 +2061,11 @@ function StatusFilter({ prefs, store, t }) {
             onSelect: () => store.setPrefs({ buckets: null }),
             children: t('filter.reset')
           }),
+          jsx(DropdownMenuItem, {
+            disabled: unseenCount === 0,
+            onSelect: () => store.clearAllSeen(),
+            children: t('menu.clearUnread')
+          }),
           jsx(DropdownMenuSeparator, {}),
           jsxs(DropdownMenuItem, {
             className: 'sss-filter-item sss-risk-item',
@@ -2016,7 +2087,7 @@ function StatusFilter({ prefs, store, t }) {
   })
 }
 
-function Header({ prefs, store, needsYou, urgent = 0, t }) {
+function Header({ prefs, store, needsYou, urgent = 0, unseenCount = 0, t }) {
   return jsxs('div', {
     className: 'sss-header',
     // No inner title: the tab already names the panel.
@@ -2030,7 +2101,7 @@ function Header({ prefs, store, needsYou, urgent = 0, t }) {
       jsxs('div', {
         className: 'sss-header-row',
         children: [
-          jsx(StatusFilter, { prefs, store, t }),
+          jsx(StatusFilter, { prefs, store, unseenCount, t }),
           // Clicking the count toggles "Needs you only". Amber only when something needs input or
           // errored; Unread alone stays neutral.
           needsYou > 0 &&
@@ -2065,7 +2136,18 @@ function Header({ prefs, store, needsYou, urgent = 0, t }) {
 }
 
 /**
+ * True when the row is Unread solely because of the plugin's own unseen
+ * tracking (not a backend-stored `row.unread` flag, which this read-only
+ * plugin never mutates on the gateway).
+ */
+export function canMarkRowRead(entry, unseen) {
+  return Boolean(entry && entry.bucket === 'unread' && !entry.row?.unread && has(unseen, rowKey(entry.row)))
+}
+
+/**
  * Which right-click actions a row offers. Open and Open in new tab always.
+ * Mark as read appears for plugin-tracked Unread rows only (client-side
+ * unseen state; never writes the gateway).
  * Color goes through the SDK's `host.sessions.setColor`, only for chats on
  * the window's own connection (the ones core's Chats sidebar lists). Core
  * keeps the color in its own client-side storage, so it stays after the
@@ -2073,22 +2155,34 @@ function Header({ prefs, store, needsYou, urgent = 0, t }) {
  * Pin is not offered: core mirrors pins to the gateway (sessions.pinned), a
  * session write. Archive, rename and delete have no SDK action.
  */
-export function rowMenuActions(row, activeConnectionId, sessionsApi) {
+export function rowMenuActions(row, activeConnectionId, sessionsApi, canMarkRead = false) {
   const local = (row.connection_id || 'local') === (activeConnectionId || 'local')
 
   return {
     open: true,
     openTab: true,
+    markRead: canMarkRead === true,
     color: local && Boolean(sessionsApi) && typeof sessionsApi.setColor === 'function'
   }
 }
 
-function RowMenu({ row, owner, t }) {
-  const actions = rowMenuActions(row, atomValue('connectionId'), host.sessions)
+function RowMenu({ entry, owner, store, unseen, t }) {
+  const { row } = entry
+  const actions = rowMenuActions(row, atomValue('connectionId'), host.sessions, canMarkRowRead(entry, unseen))
   const items = [
     jsx(ContextMenuItem, { onSelect: () => void openRow(row, owner, undefined, t), children: t('menu.open') }, 'open'),
     jsx(ContextMenuItem, { onSelect: () => void openRow(row, owner, { metaKey: true }, t), children: t('menu.openTab') }, 'tab')
   ]
+
+  if (actions.markRead) {
+    items.push(
+      jsx(
+        ContextMenuItem,
+        { onSelect: () => store?.clearSeen(rowKey(row), row.id), children: t('menu.markRead') },
+        'mark-read'
+      )
+    )
+  }
 
   if (actions.color) {
     items.push(jsx(ContextMenuSeparator, {}, 'sep'))
@@ -2117,9 +2211,12 @@ function RowMenu({ row, owner, t }) {
   return jsx(ContextMenuContent, { children: items })
 }
 
-function Row(props) {
+function Row({ store, unseen, ...props }) {
   return jsxs(ContextMenu, {
-    children: [jsx(ContextMenuTrigger, { asChild: true, children: jsx(RowBody, props) }), jsx(RowMenu, { row: props.entry.row, owner: props.owner, t: props.t })]
+    children: [
+      jsx(ContextMenuTrigger, { asChild: true, children: jsx(RowBody, props) }),
+      jsx(RowMenu, { entry: props.entry, owner: props.owner, store, unseen, t: props.t })
+    ]
   })
 }
 
@@ -2194,7 +2291,7 @@ function RowBody({ entry, owner, model, projectName, showAgent, showProject, cur
   })
 }
 
-function Group({ group, mode, owners, projectNames, liveModels, collapsed, store, currentKey, t }) {
+function Group({ group, mode, owners, projectNames, liveModels, collapsed, store, unseen, currentKey, t }) {
   const rows = group.entries.map(entry => {
     const key = rowKey(entry.row)
     const owner = owners[agentKey(entry.row.connection_id, entry.row.profile)]
@@ -2204,6 +2301,8 @@ function Group({ group, mode, owners, projectNames, liveModels, collapsed, store
       {
         entry,
         owner,
+        store,
+        unseen,
         model: mode === 'sessions' ? formatModelName(liveModels?.[key] || entry.row.model || owner?.model) : null,
         projectName: projectNames[entry.row.project_id] || null,
         showAgent: mode !== 'agents' || group.kind === 'messaging',
@@ -2276,7 +2375,7 @@ function Panel({ store }) {
     body = jsx('div', { className: 'sss-note', children: t('emptyFiltered') })
   } else {
     body = view.groups.map(group =>
-      jsx(Group, { group, mode: prefs.mode, owners, projectNames, liveModels: live.data?.models, collapsed, store, currentKey, t }, group.key)
+      jsx(Group, { group, mode: prefs.mode, owners, projectNames, liveModels: live.data?.models, collapsed, store, unseen, currentKey, t }, group.key)
     )
   }
 
@@ -2290,7 +2389,7 @@ function Panel({ store }) {
   return jsxs('div', {
     className: 'sss-panel',
     children: [
-      jsx(Header, { prefs, store, needsYou: view.needsYou, urgent: view.urgent, t }),
+      jsx(Header, { prefs, store, needsYou: view.needsYou, urgent: view.urgent, unseenCount: unseen.size, t }),
       jsx('div', { className: 'sss-body', children: body }),
       notes.length > 0 && jsx('div', { className: 'sss-footer', children: notes.map(note => jsx('div', { children: note }, note)) })
     ]
@@ -2311,6 +2410,7 @@ export function fetchFresh(client, queryKey, queryFn) {
 export async function openNextNeedsYou(store, t, client = queryClient) {
   try {
     const sessions = await fetchFresh(client, SESSIONS_KEY, loadSessions)
+    store.reconcileRead?.(sessions?.rows)
     let active
 
     try {
@@ -2384,7 +2484,8 @@ export default {
           syncLive: true,
           openOwner: openOwnerFor,
           readLocal: () => store.prefs.get().readLocal === true,
-          observeLive: (active, data) => store.observeLive(active, currentKeyFor(data))
+          observeLive: (active, data) => store.observeLive(active, currentKeyFor(data)),
+          reconcileRead: rows => store.reconcileRead(rows)
         }),
       (fn, ms) => ctx.setTimeout(fn, ms)
     )

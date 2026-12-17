@@ -257,8 +257,59 @@ test('unseen chats persist, come from live edges and finished turns, and clear o
   calls.onEvent[0].listener({ type: 'message.complete', session_id: 'rt-c', connectionId: 'studio', profile: 'default' })
   assert.equal(store.unseen.get().has(k('c')), false)
 
+  // Reconciling against backend read watermarks drops read chats and persists the change.
+  store.reconcileRead([
+    { id: 'b', profile: 'atlas', connection_id: 'local', last_active: 100, last_read_at: 120, unread: false },
+    { id: 'old', profile: 'atlas', connection_id: 'local', last_active: 100, last_read_at: null, unread: false }
+  ])
+  assert.deepEqual([...store.unseen.get()], [k('old')])
+  assert.deepEqual(storage.get('unseen.v2'), [k('old')])
+
+  // Clear all locally tracked unseen marks persists an empty list.
+  store.clearAllSeen()
+  assert.equal(store.unseen.get().size, 0)
+  assert.deepEqual(storage.get('unseen.v2'), [])
+
   for (const dispose of calls.dispose) dispose()
 }))
+
+test('the next-chat command skips an unseen chat already read on the backend', async () => {
+  const { host, queryClient } = await import('@hermes/plugin-sdk')
+  const saved = { ...host }
+  const opened = []
+  const notes = []
+  const rows = [
+    { id: 'read-on-mobile', message_count: 3, last_active: 100, last_read_at: 120, unread: false, source: 'desktop' },
+    { id: 'still-unseen', message_count: 3, last_active: 80, last_read_at: null, unread: false, source: 'desktop' }
+  ]
+
+  Object.assign(host, {
+    agents: async () => ({ agents: [{ connectionId: 'local', connectionKind: 'local', profile: 'atlas' }] }),
+    listPersistedSessions: async () => ({ sessions: rows }),
+    request: async method => (method === 'session.active_list' ? { sessions: [] } : {}),
+    state: { ...host.state, profile: { get: () => 'atlas' }, connectionId: { get: () => 'local' } },
+    openSession: async (id, options) => opened.push([id, options]),
+    notify: note => notes.push(note)
+  })
+
+  try {
+    queryClient.clear()
+    const { ctx, calls, storage } = fakeCtx()
+    storage.set('unseen.v2', ['local\natlas\nread-on-mobile', 'local\natlas\nstill-unseen'])
+    const store = plugin.register(ctx)
+    const run = calls.register.find(c => c.area === 'palette').data.run
+
+    run()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.deepEqual(opened.map(([id]) => id), ['still-unseen'])
+    assert.deepEqual([...store.unseen.get()], ['local\natlas\nstill-unseen'])
+    assert.deepEqual(notes, [])
+
+    for (const dispose of calls.dispose) dispose()
+  } finally {
+    Object.assign(host, saved)
+  }
+})
 
 test('the pane tab shows an inbox icon like core tabs', async () => {
   const { Codicon } = await import('@hermes/plugin-sdk')

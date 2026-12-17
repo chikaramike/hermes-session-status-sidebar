@@ -361,10 +361,67 @@ describe('row right-click menu', () => {
   test('color only for chats on the window connection, and only with the SDK action; never pin', async () => {
     const { rowMenuActions } = await import('../desktop/plugin.js')
     const api = { pin: () => undefined, setColor: () => undefined }
-    assert.deepEqual(rowMenuActions({ connection_id: 'harbor' }, 'harbor', api), { open: true, openTab: true, color: true })
-    assert.deepEqual(rowMenuActions({ connection_id: 'local' }, 'harbor', api), { open: true, openTab: true, color: false })
-    assert.deepEqual(rowMenuActions({ connection_id: null }, null, api), { open: true, openTab: true, color: true })
-    assert.deepEqual(rowMenuActions({ connection_id: 'harbor' }, 'harbor', undefined), { open: true, openTab: true, color: false })
+    assert.deepEqual(rowMenuActions({ connection_id: 'harbor' }, 'harbor', api), { open: true, openTab: true, markRead: false, color: true })
+    assert.deepEqual(rowMenuActions({ connection_id: 'local' }, 'harbor', api), { open: true, openTab: true, markRead: false, color: false })
+    assert.deepEqual(rowMenuActions({ connection_id: null }, null, api), { open: true, openTab: true, markRead: false, color: true })
+    assert.deepEqual(rowMenuActions({ connection_id: 'harbor' }, 'harbor', undefined), { open: true, openTab: true, markRead: false, color: false })
+    assert.deepEqual(rowMenuActions({ connection_id: 'harbor' }, 'harbor', api, true), { open: true, openTab: true, markRead: true, color: true })
+  })
+
+  test('Mark as read appears only for plugin-tracked Unread rows and clears unseen locally', async () => {
+    const { canMarkRowRead } = await import('../desktop/plugin.js')
+    const unseenKey = 'local\natlas\nlocal-unread'
+    const unseenSet = new Set([unseenKey])
+    const localUnread = { id: 'local-unread', title: 'Local unread', message_count: 3, profile: 'atlas', connection_id: 'local', source: 'desktop', last_active: 5 }
+    const backendUnread = { id: 'backend-unread', title: 'Backend unread', message_count: 3, profile: 'atlas', connection_id: 'local', source: 'desktop', last_active: 5, unread: true }
+    const quiet = { id: 'quiet', title: 'Quiet', message_count: 3, profile: 'atlas', connection_id: 'local', source: 'desktop', last_active: 5 }
+
+    assert.equal(canMarkRowRead({ row: localUnread, bucket: 'unread' }, unseenSet), true)
+    assert.equal(canMarkRowRead({ row: backendUnread, bucket: 'unread' }, new Set(['local\natlas\nbackend-unread'])), false)
+    assert.equal(canMarkRowRead({ row: quiet, bucket: 'idle' }, unseenSet), false)
+
+    const { pane, store, dispose } = setup()
+    store.observeLive({ byRuntime: {}, waiting: new Set(), working: new Set([unseenKey]), covered: new Set(['agent:local:atlas']), failed: new Map() }, 'other')
+    store.observeLive({ byRuntime: {}, waiting: new Set(), working: new Set(), covered: new Set(['agent:local:atlas']), failed: new Map() }, 'other')
+    queryState({
+      sessions: { data: { rows: [localUnread, backendUnread, quiet], agents: OWNERS, unavailable: [] } },
+      live: { data: { byRuntime: {}, waiting: new Set(), working: new Set(), covered: new Set(['agent:local:atlas']), failed: new Map(), ambiguous: new Set() } }
+    })
+
+    // Walk the element tree to find ContextMenuItem nodes.
+    const findAll = (node, pred, out = []) => {
+      if (!node || typeof node !== 'object') return out
+      if (Array.isArray(node)) {
+        for (const child of node) findAll(child, pred, out)
+        return out
+      }
+      if (node.props && pred(node)) out.push(node)
+      if (typeof node.type === 'function' && /^[A-Z]/.test(node.type.name)) {
+        const rendered = node.type(node.props || {})
+        if (rendered) findAll(rendered, pred, out)
+      }
+      findAll(node.props?.children, pred, out)
+      return out
+    }
+
+    const markItems = findAll(pane.render(), node => node.type?.name === 'ContextMenuItem' && node.props?.children === 'menu.markRead')
+    assert.equal(markItems.length, 1, 'only the plugin-tracked Unread row offers Mark as read')
+    markItems[0].props.onSelect()
+    assert.equal(store.unseen.get().size, 0, 'selecting Mark as read clears the plugin unseen entry')
+
+    // Status menu offers Clear unread, disabled when unseen is empty and enabled when populated.
+    const clearWhenEmpty = findAll(pane.render(), node => node.type?.name === 'DropdownMenuItem' && node.props?.children === 'menu.clearUnread')
+    assert.equal(clearWhenEmpty.length, 1)
+    assert.equal(clearWhenEmpty[0].props.disabled, true)
+
+    store.observeLive({ byRuntime: {}, waiting: new Set(), working: new Set([unseenKey]), covered: new Set(['agent:local:atlas']), failed: new Map() }, 'other')
+    store.observeLive({ byRuntime: {}, waiting: new Set(), working: new Set(), covered: new Set(['agent:local:atlas']), failed: new Map() }, 'other')
+    const clearWhenPopulated = findAll(pane.render(), node => node.type?.name === 'DropdownMenuItem' && node.props?.children === 'menu.clearUnread')
+    assert.equal(clearWhenPopulated[0].props.disabled, false)
+    clearWhenPopulated[0].props.onSelect()
+    assert.equal(store.unseen.get().size, 0, 'selecting Clear unread clears all plugin unseen entries')
+
+    dispose()
   })
 
   test('the menu never offers Pin or Unpin, and the source never calls sessions.pin (a gateway write)', async () => {

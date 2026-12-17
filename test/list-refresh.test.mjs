@@ -130,6 +130,19 @@ describe('targeted cache patching', () => {
     assert.deepEqual(client.getQueryData(SESSIONS_KEY).rows.map(r => r.id).sort(), ['w-new', 'w1'])
   })
 
+  test('refreshOwnerList hands patched rows to reconcileRead so backend read watermarks clear unseen state', async () => {
+    const client = cacheClient({ rows: [row('w1', HARBOR)], agents: OWNERS, unavailable: [] })
+    const reconciled = []
+    const api = {
+      listPersistedSessions: async () => ({
+        sessions: [{ id: 'w1', message_count: 2, last_active: 100, last_read_at: 150, unread: false }]
+      })
+    }
+    assert.equal(await refreshOwnerList(api, client, HARBOR.key, { reconcileRead: rows => reconciled.push(rows) }), true)
+    assert.equal(reconciled.length, 1)
+    assert.equal(reconciled[0][0].last_read_at, 150)
+  })
+
   test('a failing, malformed or degraded targeted fetch leaves rows intact and creates no Idle or Unread', async () => {
     const before = { rows: [row('a1', ATLAS), row('w1', HARBOR)], agents: OWNERS, unavailable: [] }
     const failures = [

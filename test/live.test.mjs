@@ -145,9 +145,30 @@ describe('collectLive (B1: never dials another backend)', () => {
   test('asks only the open gateway, through host.request', async () => {
     const fake = api(() => ACTIVE)
     const live = await collectLive(fake, ATLAS, own(ACTIVE, ATLAS))
-    assert.deepEqual(fake.calls, [['session.active_list', {}]])
+    assert.deepEqual(fake.calls, [['session.active_list', { profile: 'atlas' }]])
     assert.deepEqual([...live.covered], ['agent:local:atlas'])
     assert.deepEqual([...live.waiting], [K('stored-1')])
+  })
+
+  test('passes { profile: owner.backendProfile } so a non-launch open profile on a shared-primary gateway reports Working instead of Idle', async () => {
+    const HARBOR_WREN = owner('harbor', 'alias-wren', 'wren')
+    const byProfile = {
+      default: { sessions: [] },
+      wren: { sessions: [{ id: 'rt-w1', session_key: 'w1', status: 'working' }] }
+    }
+    const calls = []
+    const fake = {
+      request: async (method, params) => {
+        calls.push([method, params])
+        assert.equal(method, 'session.active_list')
+        return byProfile[params?.profile || 'default'] ?? { sessions: [] }
+      }
+    }
+    const rows = [row('w1', 'alias-wren', 'harbor')]
+    const active = await collectLive(fake, HARBOR_WREN, { owners: { [HARBOR_WREN.key]: HARBOR_WREN }, rows })
+    const live = buildLive(active, new Set(), {})
+    assert.equal(statusBucket(rows[0], live), 'working')
+    assert.deepEqual(calls, [['session.active_list', { profile: 'wren' }]])
   })
 
   test('a recently touched chat on a stopped agent never causes a request (review B1 probe)', async () => {

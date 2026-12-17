@@ -350,8 +350,8 @@ describe('new-chat live sync', () => {
   test('collectOwnerLive respects transport and eligibility rules without socket holds', async () => {
     const asked = []
     const api = {
-      request: async method => {
-        asked.push(['open', method])
+      request: async (method, params) => {
+        asked.push(['open', method, params])
         return { sessions: [{ id: 'rt-a', session_key: 'a1', status: 'working' }] }
       },
       requestProfile: async (route, method, params) => {
@@ -376,7 +376,7 @@ describe('new-chat live sync', () => {
     assert.equal(localOptIn.covered.has(FERN.key), true)
 
     assert.deepEqual(asked, [
-      ['open', 'session.active_list'],
+      ['open', 'session.active_list', { profile: 'atlas' }],
       ['profile', 'wren', 'session.active_list', { profile: 'wren' }],
       ['profile', 'fern', 'session.active_list', { profile: 'fern' }]
     ])

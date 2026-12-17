@@ -165,6 +165,30 @@ describe('collectAllLive', () => {
     assert.equal(statusBucket(row('w1', ALIASED), live), 'needs-input')
     assert.equal(statusBucket(row('l1', LARK), live), 'unknown', 'failed remote read stays unknown, never idle')
   })
+
+  test('passes { profile: openOwner.backendProfile } on the open gateway call when a non-launch remote profile is open', async () => {
+    const owners = { [ATLAS.key]: ATLAS, [WREN.key]: WREN }
+    const rows = [row('a1', ATLAS), row('w1', WREN)]
+    const byProfile = {
+      default: { sessions: [] },
+      atlas: { sessions: [] },
+      wren: { sessions: [{ id: 'rt-w1', session_key: 'w1', status: 'working' }] }
+    }
+    const openCalls = []
+    const api = {
+      request: async (method, params) => {
+        openCalls.push([method, params])
+        return byProfile[params?.profile || 'default'] ?? { sessions: [] }
+      },
+      requestProfile: async (_route, _method, params) => byProfile[params?.profile || 'default'] ?? { sessions: [] }
+    }
+
+    const active = await collectAllLive(api, WREN, { owners, rows, activeConnectionId: 'harbor', retain: false })
+    const live = buildLive(active, new Set(), {})
+    assert.deepEqual(openCalls, [['session.active_list', { profile: 'wren' }]])
+    assert.equal(statusBucket(row('w1', WREN), live), 'working')
+    assert.equal(statusBucket(row('a1', ATLAS), live), 'idle')
+  })
 })
 
 describe('collectSessions marks kind and whether the list loaded', () => {

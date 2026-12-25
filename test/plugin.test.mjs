@@ -393,6 +393,62 @@ test('the next-chat command reconciles after live observation and even when live
   }
 })
 
+test('B1: openNextNeedsYou never erases a completion observed after a pre-completion list snapshot', async () => {
+  const { host, queryClient } = await import('@hermes/plugin-sdk')
+  const saved = { ...host }
+  const opened = []
+  const notes = []
+  let activeCalls = 0
+
+  Object.assign(host, {
+    agents: async () => ({ agents: [{ connectionId: 'local', connectionKind: 'local', profile: 'atlas' }] }),
+    listPersistedSessions: async () => ({
+      sessions: [
+        { id: 'mid-turn-read', message_count: 3, last_active: 120, last_read_at: 150, unread: false, source: 'desktop' },
+        { id: 'brand-new', message_count: 1, last_active: 125, last_read_at: null, unread: false, source: 'desktop' }
+      ]
+    }),
+    request: async method => {
+      if (method === 'profiles.list') return { profiles: [] }
+      activeCalls += 1
+      // First live check (before loadSessions): still working.
+      // Second live check (after loadSessions saw brand-new): now finished!
+      return activeCalls === 1
+        ? { sessions: [{ id: 'rt-m', session_key: 'mid-turn-read', status: 'working' }] }
+        : { sessions: [] }
+    },
+    state: { ...host.state, gatewayProfile: { get: () => 'atlas' }, profile: { get: () => 'atlas' }, connectionId: { get: () => 'local' } },
+    openSession: async (id, options) => opened.push([id, options]),
+    notify: note => notes.push(note)
+  })
+
+  try {
+    queryClient.clear()
+    const { ctx, calls } = fakeCtx()
+    const store = plugin.register(ctx)
+    const run = calls.register.find(c => c.area === 'palette').data.run
+
+    queryClient.setQueryData(SESSIONS_KEY, {
+      agents: { 'agent:local:atlas': { key: 'agent:local:atlas', connectionId: 'local', profile: 'atlas', backendProfile: 'atlas', route: null } },
+      rows: [{ id: 'mid-turn-read', profile: 'atlas', connection_id: 'local', message_count: 2, last_active: 80, last_read_at: 100, unread: false }]
+    })
+    store.observeLive(
+      { byRuntime: { 'rt-m': 'local\natlas\nmid-turn-read' }, waiting: new Set(), working: new Set(['local\natlas\nmid-turn-read']), covered: new Set(['agent:local:atlas']), failed: new Map() },
+      'other'
+    )
+
+    run()
+    await new Promise(resolve => setTimeout(resolve, 25))
+    assert.deepEqual([...store.unseen.get()], ['local\natlas\nmid-turn-read'])
+    assert.deepEqual(opened.map(([id]) => id), ['mid-turn-read'])
+    assert.deepEqual(notes, [])
+
+    for (const dispose of calls.dispose) dispose()
+  } finally {
+    Object.assign(host, saved)
+  }
+})
+
 test('the pane tab shows an inbox icon like core tabs', async () => {
   const { Codicon } = await import('@hermes/plugin-sdk')
   const { ctx, calls } = fakeCtx()

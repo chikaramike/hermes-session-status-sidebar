@@ -1129,6 +1129,74 @@ export function mergeOwnerLive(existing, ownerKey, ownerLive) {
 }
 
 /**
+ * Keep newer per-owner live slices from `cached` when an older full poll
+ * resolves after targeted owner reads, applying `incoming` for every other
+ * owner so slow remotes are not dropped.
+ */
+export function preserveOwners(incoming, cached, keepOwners) {
+  if (!keepOwners?.size || !cached) {
+    return incoming
+  }
+
+  const merged = emptyLive()
+
+  const copyFrom = (source, match) => {
+    if (!source) {
+      return
+    }
+
+    for (const [runtimeId, key] of Object.entries(source.byRuntime || {})) {
+      if (match(ownerOfKey(key))) {
+        merged.byRuntime[runtimeId] = key
+      }
+    }
+
+    for (const [key, model] of Object.entries(source.models || {})) {
+      if (match(ownerOfKey(key))) {
+        merged.models[key] = model
+      }
+    }
+
+    for (const name of ['waiting', 'working', 'ambiguous']) {
+      for (const key of source[name] || []) {
+        if (match(ownerOfKey(key))) {
+          merged[name].add(key)
+        }
+      }
+    }
+
+    for (const key of source.covered || []) {
+      if (match(key)) {
+        merged.covered.add(key)
+      }
+    }
+
+    for (const [key, value] of source.failed || []) {
+      if (match(key)) {
+        merged.failed.set(key, value)
+      }
+    }
+  }
+
+  copyFrom(incoming, owner => !keepOwners.has(owner))
+  copyFrom(cached, owner => keepOwners.has(owner))
+
+  for (const key of merged.ambiguous) {
+    merged.working.delete(key)
+    merged.waiting.delete(key)
+    delete merged.models[key]
+  }
+
+  for (const [runtimeId, key] of Object.entries(merged.byRuntime)) {
+    if (merged.ambiguous.has(key)) {
+      delete merged.byRuntime[runtimeId]
+    }
+  }
+
+  return merged
+}
+
+/**
  * Which owner a gateway event names. An event tagged with `profile` (and
  * `connectionId`, when present) is matched to that owner among `owners` on
  * the open connection; no match means the event is ignored (null). An
@@ -1670,7 +1738,6 @@ function createStore(ctx) {
   let clock = 0
   let liveClock = 0
   let appliedFullLiveSeq = 0
-  let maxAppliedLiveSeq = 0
   const appliedOwnerLiveSeq = new Map()
   const workingFloorByKey = new Map()
   let lastActive = null
@@ -1723,25 +1790,47 @@ function createStore(ctx) {
     observeLive(active, focusedKey, options) {
       const liveSeq = options?.liveSeq
       const ownerKey = options?.ownerKey
+      let effective = active
+      let preservedOwners = null
 
       if (liveSeq != null) {
-        const floor = ownerKey ? Math.max(appliedFullLiveSeq, appliedOwnerLiveSeq.get(ownerKey) ?? 0) : maxAppliedLiveSeq
+        if (ownerKey) {
+          const floor = Math.max(appliedFullLiveSeq, appliedOwnerLiveSeq.get(ownerKey) ?? 0)
 
-        if (liveSeq <= floor) {
-          return false
+          if (liveSeq <= floor) {
+            return false
+          }
+        } else {
+          if (liveSeq <= appliedFullLiveSeq) {
+            return false
+          }
+
+          const newer = new Set()
+
+          for (const [key, seq] of appliedOwnerLiveSeq) {
+            if (seq > liveSeq) {
+              newer.add(key)
+            }
+          }
+
+          if (newer.size > 0) {
+            preservedOwners = newer
+            effective = preserveOwners(active, options?.cachedLive ?? lastActive, newer)
+          }
         }
       }
 
-      let effective = active
-
-      if (liveSeq != null && active?.working?.size && workingFloorByKey.size > 0) {
+      if (liveSeq != null && effective?.working?.size && workingFloorByKey.size > 0) {
         const staleKeys = new Set()
 
-        for (const key of active.working) {
+        for (const key of effective.working) {
           const floor = workingFloorByKey.get(key)
 
           if (floor != null) {
-            if (floor > liveSeq) {
+            const keyOwner = ownerOfKey(key)
+            const fromCache = (ownerKey && keyOwner !== ownerKey) || (preservedOwners && preservedOwners.has(keyOwner))
+
+            if (fromCache || floor > liveSeq) {
               staleKeys.add(key)
             } else {
               workingFloorByKey.delete(key)
@@ -1750,7 +1839,7 @@ function createStore(ctx) {
         }
 
         if (staleKeys.size > 0) {
-          effective = dropWorkingKeys(active, staleKeys)
+          effective = dropWorkingKeys(effective, staleKeys)
         }
       }
 
@@ -1780,10 +1869,12 @@ function createStore(ctx) {
           appliedOwnerLiveSeq.set(ownerKey, liveSeq)
         } else {
           appliedFullLiveSeq = liveSeq
-        }
 
-        if (liveSeq > maxAppliedLiveSeq) {
-          maxAppliedLiveSeq = liveSeq
+          for (const [key, seq] of appliedOwnerLiveSeq) {
+            if (seq <= liveSeq) {
+              appliedOwnerLiveSeq.delete(key)
+            }
+          }
         }
       }
 
@@ -2164,12 +2255,41 @@ export async function refreshOwnerList(api, client, ownerKey, options) {
     }
 
     if (ownerLive) {
-      const merged = mergeOwnerLive(client.getQueryData(LIVE_KEY), freshOwner.key, ownerLive)
-      const baselineRows = [...(beforeRows ?? []), ...(patched?.rows ?? [])]
-      const applied = options.observeLive?.(merged, patched, { baselineRows, liveSeq, ownerKey: freshOwner.key })
+      const applyMerged = (liveResult, seq) => {
+        const merged = mergeOwnerLive(client.getQueryData(LIVE_KEY), freshOwner.key, liveResult)
+        const applied = options.observeLive?.(merged, patched, {
+          baselineRows: beforeRows,
+          liveSeq: seq,
+          ownerKey: freshOwner.key
+        })
 
-      if (applied !== false) {
+        if (applied === false) {
+          return false
+        }
+
         client.setQueryData(LIVE_KEY, applied && typeof applied === 'object' ? applied : merged)
+        return true
+      }
+
+      // If a newer full poll overtook our targeted read (possibly against the
+      // pre-patch rows without this new chat), re-read once against the patched
+      // rows before publishing SESSIONS_KEY so a new working chat never flashes Idle.
+      if (!applyMerged(ownerLive, liveSeq)) {
+        liveSeq = options.beginLive?.()
+        ownerLive = await readLive(patched)
+        fresh = client.getQueryData(SESSIONS_KEY)
+        freshOwner = fresh?.agents?.[ownerKey]
+
+        if (!freshOwner) {
+          return false
+        }
+
+        patched = patchOwnerRows(fresh, freshOwner, page.sessions)
+        finalOwner = freshOwner
+
+        if (ownerLive) {
+          applyMerged(ownerLive, liveSeq)
+        }
       }
     }
   }
@@ -2197,8 +2317,7 @@ function useSessions(store) {
 
       try {
         if (store && previous && queryClient.getQueryData(LIVE_KEY) && hasNewVisibleRows(previous, next)) {
-          const baselineRows = [...(previous.rows ?? []), ...(next?.rows ?? [])]
-          const active = await fetchLive(store, next, false, { baselineRows, staleFallback: true })
+          const active = await fetchLive(store, next, false, { baselineRows: previous.rows, staleFallback: true })
 
           if (active) {
             queryClient.setQueryData(LIVE_KEY, active)
@@ -2217,11 +2336,27 @@ function useSessions(store) {
 
 /** The live query function: read the open gateway, then feed the unseen tracker. */
 async function fetchLive(store, sessions, retain = true, options) {
-  const data = sessions ?? queryClient.getQueryData(SESSIONS_KEY)
-  const liveSeq = store.beginLive?.()
-  const active = await loadLiveFor(data, store.prefs.get(), retain)
+  let data = sessions ?? queryClient.getQueryData(SESSIONS_KEY)
+  let liveSeq = store.beginLive?.()
+  let active = await loadLiveFor(data, store.prefs.get(), retain)
+
+  // If SESSIONS_KEY changed while an unpinned live poll was in flight (for
+  // example a targeted refresh added a new working chat), parseActiveList ran
+  // against older rows and could drop that chat and mark it Unread. Re-read
+  // once against the latest cached rows before applying.
+  if (!sessions) {
+    const latest = queryClient.getQueryData(SESSIONS_KEY)
+
+    if (latest && latest !== data) {
+      data = latest
+      liveSeq = store.beginLive?.()
+      active = await loadLiveFor(data, store.prefs.get(), retain)
+    }
+  }
+
   const applied = store.observeLive(active, currentKeyFor(data), {
     baselineRows: options?.baselineRows ?? data?.rows,
+    cachedLive: queryClient.getQueryData(LIVE_KEY),
     liveSeq
   })
 
@@ -2688,8 +2823,9 @@ export async function openNextNeedsYou(store, t, client = queryClient) {
 
     if (!previous || (active !== undefined && hasNewVisibleRows(previous, sessions))) {
       try {
-        const baselineRows = previous ? [...(previous.rows ?? []), ...(sessions?.rows ?? [])] : sessions?.rows
-        active = await fetchFresh(client, LIVE_KEY, () => fetchLive(store, sessions, false, { baselineRows }))
+        active = await fetchFresh(client, LIVE_KEY, () =>
+          fetchLive(store, sessions, false, { baselineRows: previous?.rows ?? sessions?.rows })
+        )
       } catch {
         active = active ?? undefined
       }

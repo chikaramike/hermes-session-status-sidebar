@@ -1740,6 +1740,7 @@ function createStore(ctx) {
   let appliedFullLiveSeq = 0
   const appliedOwnerLiveSeq = new Map()
   const workingFloorByKey = new Map()
+  const workingBaselineByKey = new Map()
   let lastActive = null
 
   const recordWorkingFloor = keys => {
@@ -1856,9 +1857,34 @@ function createStore(ctx) {
         if (!previous.has(key)) {
           // Never backdate a newly observed completion before an earlier list
           // snapshot; only a list read started strictly after this observation
-          // with an advanced last_read_at watermark can clear it.
-          unseenMeta.set(key, { seq: ++clock, baseline: rowReadWatermark(options?.baselineRows, key) })
+          // with an advanced last_read_at watermark can clear it. Prefer the
+          // watermark captured when the chat was first seen working so a sweep
+          // carrying a post-completion read between polls does not lock the
+          // baseline at that read.
+          const baseline = workingBaselineByKey.has(key)
+            ? workingBaselineByKey.get(key)
+            : rowReadWatermark(options?.baselineRows, key)
+          workingBaselineByKey.delete(key)
+          unseenMeta.set(key, { seq: ++clock, baseline })
         }
+      }
+
+      if (effective?.working) {
+        for (const key of workingBaselineByKey.keys()) {
+          if (!effective.working.has(key)) {
+            workingBaselineByKey.delete(key)
+          }
+        }
+
+        if (Array.isArray(options?.baselineRows)) {
+          for (const key of effective.working) {
+            if (!workingBaselineByKey.has(key)) {
+              workingBaselineByKey.set(key, rowReadWatermark(options.baselineRows, key))
+            }
+          }
+        }
+      } else {
+        workingBaselineByKey.clear()
       }
 
       setUnseen(next)
@@ -1888,11 +1914,15 @@ function createStore(ctx) {
         // Drop from lastActive.working so a pending idle poll will not re-add
         // this same completion after it is focused or manually cleared.
         const finished = new Set([key])
+        const baseline = workingBaselineByKey.has(key)
+          ? workingBaselineByKey.get(key)
+          : rowReadWatermark(baselineRows, key)
+        workingBaselineByKey.delete(key)
         lastActive = dropWorkingKeys(lastActive, finished)
         recordWorkingFloor(finished)
 
         if (key !== focusedKey && !unseen.get().has(key)) {
-          unseenMeta.set(key, { seq: ++clock, baseline: rowReadWatermark(baselineRows, key) })
+          unseenMeta.set(key, { seq: ++clock, baseline })
           setUnseen(new Set(unseen.get()).add(key))
         }
       }
@@ -1912,6 +1942,7 @@ function createStore(ctx) {
 
       if (target) {
         unseenMeta.delete(target)
+        workingBaselineByKey.delete(target)
         const cleared = new Set([target])
         lastActive = dropWorkingKeys(lastActive, cleared)
         recordWorkingFloor(cleared)
@@ -1932,6 +1963,7 @@ function createStore(ctx) {
           if (!next.has(key)) {
             removed.add(key)
             unseenMeta.delete(key)
+            workingBaselineByKey.delete(key)
           }
         }
 
@@ -1945,6 +1977,10 @@ function createStore(ctx) {
       const previous = unseen.get()
 
       if (previous.size > 0) {
+        for (const key of previous) {
+          workingBaselineByKey.delete(key)
+        }
+
         lastActive = dropWorkingKeys(lastActive, previous)
         recordWorkingFloor(previous)
         unseenMeta.clear()
@@ -2337,6 +2373,7 @@ function useSessions(store) {
 /** The live query function: read the open gateway, then feed the unseen tracker. */
 async function fetchLive(store, sessions, retain = true, options) {
   let data = sessions ?? queryClient.getQueryData(SESSIONS_KEY)
+  const startRows = data?.rows
   let liveSeq = store.beginLive?.()
   let active = await loadLiveFor(data, store.prefs.get(), retain)
 
@@ -2355,7 +2392,7 @@ async function fetchLive(store, sessions, retain = true, options) {
   }
 
   const applied = store.observeLive(active, currentKeyFor(data), {
-    baselineRows: options?.baselineRows ?? data?.rows,
+    baselineRows: options?.baselineRows ?? startRows,
     cachedLive: queryClient.getQueryData(LIVE_KEY),
     liveSeq
   })

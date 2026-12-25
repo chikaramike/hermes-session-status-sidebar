@@ -763,4 +763,462 @@ describe('new-chat live sync', () => {
       queryClient.setQueryData(LIVE_KEY, savedLive)
     }
   })
+
+  test('B1: pre-completion sweep snapshot never erases a completion observed by its live continuation', async () => {
+    const { host, queryClient } = await import('@hermes/plugin-sdk')
+    const savedHost = { ...host }
+    const savedSessions = queryClient.getQueryData(SESSIONS_KEY)
+    const savedLive = queryClient.getQueryData(LIVE_KEY)
+    const savedUseQuery = globalThis.__sssUseQuery
+    let sessionsQueryFn = null
+    let pane = null
+    const storage = new Map()
+    const ctx = {
+      i18n: { register: () => undefined, t: key => key },
+      storage: { get: key => storage.get(key), set: (key, value) => storage.set(key, value) },
+      onDispose: () => undefined,
+      onEvent: () => () => undefined,
+      register: entry => {
+        if (entry.id === 'panel') pane = entry
+      },
+      setTimeout: () => () => undefined
+    }
+
+    const baseRow = { ...row('a1', ATLAS), last_active: 80, last_read_at: 100, unread: false }
+    const key = 'local\natlas\na1'
+    let listResponse = { sessions: [{ ...baseRow, last_active: 120, last_read_at: 150 }, row('a-new', ATLAS)] }
+
+    Object.assign(host, {
+      state: { ...host.state, gatewayProfile: { get: () => 'atlas' }, profile: { get: () => 'atlas' }, connectionId: { get: () => 'local' } },
+      agents: async () => ({ agents: [{ connectionId: 'local', connectionKind: 'local', profile: 'atlas' }], primaryConnectionId: 'local' }),
+      profileRoutes: async () => [],
+      listPersistedSessions: async () => listResponse,
+      request: async method => (method === 'profiles.list' ? { profiles: [] } : { sessions: [] })
+    })
+
+    const initial = { rows: [baseRow], agents: { [ATLAS.key]: ATLAS }, unavailable: [] }
+    const working = {
+      byRuntime: { 'rt-a1': key },
+      models: {},
+      waiting: new Set(),
+      working: new Set([key]),
+      covered: new Set([ATLAS.key]),
+      failed: new Map(),
+      ambiguous: new Set()
+    }
+    queryClient.setQueryData(SESSIONS_KEY, initial)
+    queryClient.setQueryData(LIVE_KEY, working)
+    globalThis.__sssUseQuery = options => {
+      if (options?.queryKey?.[1] === 'sessions') sessionsQueryFn = options.queryFn
+      return { data: queryClient.getQueryData(options.queryKey), isPending: false, isError: false, refetch: () => undefined }
+    }
+
+    try {
+      const store = plugin.register(ctx)
+      store.observeLive(working, null)
+      const root = pane.render()
+      root.type(root.props)
+
+      // Sweep #1: snapshot reports last_read_at=150 while turn was still working,
+      // then its live continuation observes completion. The earlier snapshot must
+      // not erase the just-created unseen mark.
+      const next1 = await sessionsQueryFn()
+      queryClient.setQueryData(SESSIONS_KEY, next1)
+      assert.equal(store.unseen.get().has(key), true, 'pre-completion snapshot must keep completion unseen')
+
+      // Sweep #2: still last_read_at=150 (not read after completion) -> must stay unseen.
+      listResponse = { sessions: [{ ...baseRow, last_active: 120, last_read_at: 150 }, row('a-new', ATLAS)] }
+      const next2 = await sessionsQueryFn()
+      queryClient.setQueryData(SESSIONS_KEY, next2)
+      assert.equal(store.unseen.get().has(key), true, 'unchanged pre-completion watermark must not clear unseen')
+
+      // Sweep #3: backend watermark advances to 180 after completion -> now clears.
+      listResponse = { sessions: [{ ...baseRow, last_active: 160, last_read_at: 180, unread: false }, row('a-new', ATLAS)] }
+      await sessionsQueryFn()
+      assert.equal(store.unseen.get().has(key), false, 'genuinely later advanced watermark clears unseen')
+    } finally {
+      globalThis.__sssUseQuery = savedUseQuery
+      Object.assign(host, savedHost)
+      queryClient.setQueryData(SESSIONS_KEY, savedSessions)
+      queryClient.setQueryData(LIVE_KEY, savedLive)
+    }
+  })
+
+  test('B1: targeted refreshOwnerList pre-completion snapshot never erases a completion observed by its live read', async () => {
+    const storage = new Map()
+    const ctx = {
+      i18n: { register: () => undefined, t: key => key },
+      storage: { get: key => storage.get(key), set: (key, value) => storage.set(key, value) },
+      onDispose: () => undefined,
+      onEvent: () => () => undefined,
+      register: () => undefined,
+      setTimeout: () => () => undefined
+    }
+    const store = plugin.register(ctx)
+    const key = 'local\natlas\na1'
+    const baseRow = { ...row('a1', ATLAS), last_active: 80, last_read_at: 100, unread: false }
+    const working = {
+      byRuntime: { 'rt-a1': key },
+      models: {},
+      waiting: new Set(),
+      working: new Set([key]),
+      covered: new Set([ATLAS.key]),
+      failed: new Map(),
+      ambiguous: new Set()
+    }
+    store.observeLive(working, null)
+    const client = cacheClient({ rows: [baseRow], agents: { [ATLAS.key]: ATLAS }, unavailable: [] })
+    client.setQueryData(LIVE_KEY, working)
+
+    let sessions = [{ ...baseRow, last_active: 120, last_read_at: 150, unread: false }, row('a-new', ATLAS)]
+    const api = {
+      listPersistedSessions: async () => ({ sessions }),
+      request: async () => ({ sessions: [] })
+    }
+    const opts = {
+      syncLive: true,
+      openOwner: () => ATLAS,
+      readLocal: () => false,
+      beginFetch: () => store.beginFetch(),
+      beginLive: () => store.beginLive(),
+      observeLive: (active, data, options) => store.observeLive(active, null, options),
+      reconcileRead: (rows, fetchSeq) => store.reconcileRead(rows, fetchSeq)
+    }
+
+    assert.equal(await refreshOwnerList(api, client, ATLAS.key, opts), true)
+    assert.equal(store.unseen.get().has(key), true, 'targeted pre-completion snapshot must keep completion unseen')
+
+    // Subsequent fetch with unchanged watermark (150) keeps unseen; advanced watermark (190) clears it.
+    assert.equal(await refreshOwnerList(api, client, ATLAS.key, opts), true)
+    assert.equal(store.unseen.get().has(key), true)
+
+    sessions = [{ ...baseRow, last_active: 160, last_read_at: 190, unread: false }, row('a-new', ATLAS)]
+    assert.equal(await refreshOwnerList(api, client, ATLAS.key, opts), true)
+    assert.equal(store.unseen.get().has(key), false)
+  })
+
+  test('B2 (issue #5): a late working sweep cannot overwrite fresher idle status or resurrect cleared Unread', async () => {
+    const { host, queryClient } = await import('@hermes/plugin-sdk')
+    const savedHost = { ...host }
+    const savedSessions = queryClient.getQueryData(SESSIONS_KEY)
+    const savedLive = queryClient.getQueryData(LIVE_KEY)
+    const savedUseQuery = globalThis.__sssUseQuery
+    const queries = {}
+    let pane = null
+    const storage = new Map()
+    const ctx = {
+      i18n: { register: () => undefined, t: key => key },
+      storage: { get: key => storage.get(key), set: (key, value) => storage.set(key, value) },
+      onDispose: () => undefined,
+      onEvent: () => () => undefined,
+      register: entry => {
+        if (entry.id === 'panel') pane = entry
+      },
+      setTimeout: () => () => undefined
+    }
+
+    const r = row('a1', ATLAS)
+    const key = 'local\natlas\na1'
+    const initial = { rows: [r], agents: { [ATLAS.key]: ATLAS }, unavailable: [] }
+    const working = {
+      byRuntime: { 'rt-a1': key },
+      models: {},
+      waiting: new Set(),
+      working: new Set([key]),
+      covered: new Set([ATLAS.key]),
+      failed: new Map(),
+      ambiguous: new Set()
+    }
+
+    let finishOldSweep
+    let sweepLiveStarted
+    const sweepInFlight = new Promise(resolve => {
+      sweepLiveStarted = resolve
+    })
+    let activeListCalls = 0
+
+    Object.assign(host, {
+      state: { ...host.state, gatewayProfile: { get: () => 'atlas' }, profile: { get: () => 'atlas' }, connectionId: { get: () => 'local' } },
+      agents: async () => ({ agents: [{ connectionId: 'local', connectionKind: 'local', profile: 'atlas' }], primaryConnectionId: 'local' }),
+      profileRoutes: async () => [],
+      listPersistedSessions: async () => ({ sessions: [r, row('a-new', ATLAS)] }),
+      request: async method => {
+        if (method === 'profiles.list') return { profiles: [] }
+        activeListCalls += 1
+        if (activeListCalls === 1) {
+          sweepLiveStarted()
+          return new Promise(resolve => {
+            finishOldSweep = () => resolve({ sessions: [{ id: 'rt-a1', session_key: 'a1', status: 'working' }] })
+          })
+        }
+        return { sessions: [] }
+      }
+    })
+
+    queryClient.setQueryData(SESSIONS_KEY, initial)
+    queryClient.setQueryData(LIVE_KEY, working)
+    globalThis.__sssUseQuery = options => {
+      queries[options.queryKey[1]] = options
+      return { data: queryClient.getQueryData(options.queryKey), isPending: false, isError: false, refetch: () => undefined }
+    }
+
+    try {
+      const store = plugin.register(ctx)
+      store.observeLive(working, null)
+      const root = pane.render()
+      root.type(root.props)
+
+      // Start the 30 s sweep; pause its live continuation while it holds old working status.
+      const sweepPromise = queries.sessions.queryFn()
+      await sweepInFlight
+
+      // A newer live poll sees idle, creates Unread, and the user clears it manually.
+      const newerIdle = await queries.live.queryFn()
+      queryClient.setQueryData(LIVE_KEY, newerIdle)
+      assert.equal(store.unseen.get().has(key), true)
+      store.clearSeen(key, 'a1')
+      assert.equal(store.unseen.get().size, 0)
+
+      // Release the older sweep's working response: LIVE_KEY must stay idle.
+      finishOldSweep()
+      const swept = await sweepPromise
+      queryClient.setQueryData(SESSIONS_KEY, swept)
+      assert.equal(queryClient.getQueryData(LIVE_KEY).working.has(key), false, 'stale sweep must not overwrite fresher idle live status')
+
+      // Two subsequent fresh idle polls must keep the cleared mark clear.
+      for (let i = 0; i < 2; i += 1) {
+        const fresh = await queries.live.queryFn()
+        queryClient.setQueryData(LIVE_KEY, fresh)
+        assert.equal(fresh.working.size, 0)
+        assert.equal(store.unseen.get().has(key), false, 'cleared mark must not resurrect after fresh idle polls')
+      }
+    } finally {
+      globalThis.__sssUseQuery = savedUseQuery
+      Object.assign(host, savedHost)
+      queryClient.setQueryData(SESSIONS_KEY, savedSessions)
+      queryClient.setQueryData(LIVE_KEY, savedLive)
+    }
+  })
+
+  test('B2: stale useLive and stale targeted refreshOwnerList are discarded, while concurrent independent owners both apply', async () => {
+    const storage = new Map()
+    const ctx = {
+      i18n: { register: () => undefined, t: key => key },
+      storage: { get: key => storage.get(key), set: (key, value) => storage.set(key, value) },
+      onDispose: () => undefined,
+      onEvent: () => () => undefined,
+      register: () => undefined,
+      setTimeout: () => () => undefined
+    }
+    const store = plugin.register(ctx)
+    const atlasKey = 'local\natlas\na1'
+    const harborKey = 'harbor\nwren\nw1'
+    const client = cacheClient({ rows: [row('a1', ATLAS), row('w1', HARBOR)], agents: OWNERS, unavailable: [] })
+    client.setQueryData(LIVE_KEY, {
+      byRuntime: {},
+      models: {},
+      waiting: new Set(),
+      working: new Set(),
+      covered: new Set([ATLAS.key, HARBOR.key]),
+      failed: new Map(),
+      ambiguous: new Set()
+    })
+
+    // 1. Concurrent targeted refreshes for two different owners resolving out of order both apply.
+    let resolveAtlasLive
+    let resolveHarborLive
+    let atlasLiveCalls = 0
+    const api = {
+      listPersistedSessions: async route =>
+        route?.connectionId === 'harbor'
+          ? { sessions: [row('w1', HARBOR), row('w-new', HARBOR)] }
+          : { sessions: [row('a1', ATLAS), row('a-new', ATLAS)] },
+      request: () =>
+        ++atlasLiveCalls === 1
+          ? new Promise(resolve => {
+              resolveAtlasLive = resolve
+            })
+          : Promise.resolve({ sessions: [{ id: 'rt-a', session_key: 'a1', status: 'working' }] }),
+      requestProfile: () =>
+        new Promise(resolve => {
+          resolveHarborLive = resolve
+        })
+    }
+    const opts = {
+      syncLive: true,
+      openOwner: () => ATLAS,
+      readLocal: () => false,
+      beginFetch: () => store.beginFetch(),
+      beginLive: () => store.beginLive(),
+      observeLive: (active, data, options) => store.observeLive(active, null, options),
+      reconcileRead: (rows, fetchSeq) => store.reconcileRead(rows, fetchSeq)
+    }
+
+    const pAtlas = refreshOwnerList(api, client, ATLAS.key, opts)
+    const pHarbor = refreshOwnerList(api, client, HARBOR.key, opts)
+    await new Promise(resolve => setTimeout(resolve, 10))
+
+    // Harbor started second and finishes first; Atlas started first and finishes second.
+    resolveHarborLive({ sessions: [{ id: 'rt-w', session_key: 'w1', status: 'working' }] })
+    assert.equal(await pHarbor, true)
+    resolveAtlasLive({ sessions: [{ id: 'rt-a', session_key: 'a1', status: 'working' }] })
+    assert.equal(await pAtlas, true)
+
+    assert.equal(client.getQueryData(LIVE_KEY).working.has(harborKey), true)
+    assert.equal(client.getQueryData(LIVE_KEY).working.has(atlasKey), true)
+
+    // 2. A newer full live poll makes an older targeted refresh stale and ignored.
+    const oldTargetedSeq = store.beginLive()
+    const newerFullSeq = store.beginLive()
+    const idleFull = {
+      byRuntime: {},
+      models: {},
+      waiting: new Set(),
+      working: new Set(),
+      covered: new Set([ATLAS.key, HARBOR.key]),
+      failed: new Map(),
+      ambiguous: new Set()
+    }
+    assert.ok(store.observeLive(idleFull, null, { liveSeq: newerFullSeq }))
+    assert.equal(
+      store.observeLive(
+        { ...idleFull, working: new Set([atlasKey]) },
+        null,
+        { liveSeq: oldTargetedSeq, ownerKey: ATLAS.key }
+      ),
+      false,
+      'older targeted live read must be rejected after newer full live read'
+    )
+
+    // 3. An in-flight live read started before markFinished + clearSeen cannot resurrect Unread.
+    store.clearAllSeen()
+    const startWorking = {
+      byRuntime: { 'rt-a2': atlasKey },
+      models: {},
+      waiting: new Set(),
+      working: new Set([atlasKey]),
+      covered: new Set([ATLAS.key]),
+      failed: new Map(),
+      ambiguous: new Set()
+    }
+    assert.ok(store.observeLive(startWorking, null, { liveSeq: store.beginLive() }))
+    const inFlightPollSeq = store.beginLive()
+    store.markFinished('rt-a2', null, ATLAS.key, [row('a1', ATLAS)])
+    assert.equal(store.unseen.get().has(atlasKey), true)
+    store.clearSeen(atlasKey, 'a1')
+    assert.equal(store.unseen.get().size, 0)
+
+    // In-flight poll resolves with old working state -> atlasKey is stripped from working.
+    const applied = store.observeLive(startWorking, null, { liveSeq: inFlightPollSeq })
+    assert.ok(applied && typeof applied === 'object')
+    assert.equal(applied.working.has(atlasKey), false, 'key cleared after poll started must be stripped from working')
+
+    // Next fresh idle poll must not resurrect Unread.
+    assert.ok(store.observeLive(idleFull, null, { liveSeq: store.beginLive() }))
+    assert.equal(store.unseen.get().has(atlasKey), false)
+
+    // A genuinely new later turn still becomes Unread when it finishes.
+    assert.ok(store.observeLive(startWorking, null, { liveSeq: store.beginLive() }))
+    assert.ok(store.observeLive(idleFull, null, { liveSeq: store.beginLive() }))
+    assert.equal(store.unseen.get().has(atlasKey), true)
+  })
+
+  test('B2: a stale useLive poll resolving after a newer useSessions continuation returns the fresher cached live state', async () => {
+    const { host, queryClient } = await import('@hermes/plugin-sdk')
+    const savedHost = { ...host }
+    const savedSessions = queryClient.getQueryData(SESSIONS_KEY)
+    const savedLive = queryClient.getQueryData(LIVE_KEY)
+    const savedUseQuery = globalThis.__sssUseQuery
+    const queries = {}
+    let pane = null
+    const storage = new Map()
+    const ctx = {
+      i18n: { register: () => undefined, t: key => key },
+      storage: { get: key => storage.get(key), set: (key, value) => storage.set(key, value) },
+      onDispose: () => undefined,
+      onEvent: () => () => undefined,
+      register: entry => {
+        if (entry.id === 'panel') pane = entry
+      },
+      setTimeout: () => () => undefined
+    }
+
+    const r = row('a1', ATLAS)
+    const key = 'local\natlas\na1'
+    const initial = { rows: [r], agents: { [ATLAS.key]: ATLAS }, unavailable: [] }
+    const working = {
+      byRuntime: { 'rt-a1': key },
+      models: {},
+      waiting: new Set(),
+      working: new Set([key]),
+      covered: new Set([ATLAS.key]),
+      failed: new Map(),
+      ambiguous: new Set()
+    }
+
+    let finishOldPoll
+    let oldPollStarted
+    const pollInFlight = new Promise(resolve => {
+      oldPollStarted = resolve
+    })
+    let calls = 0
+
+    Object.assign(host, {
+      state: { ...host.state, gatewayProfile: { get: () => 'atlas' }, profile: { get: () => 'atlas' }, connectionId: { get: () => 'local' } },
+      agents: async () => ({ agents: [{ connectionId: 'local', connectionKind: 'local', profile: 'atlas' }], primaryConnectionId: 'local' }),
+      profileRoutes: async () => [],
+      listPersistedSessions: async () => ({ sessions: [r, row('a-new', ATLAS)] }),
+      request: async method => {
+        if (method === 'profiles.list') return { profiles: [] }
+        calls += 1
+        if (calls === 1) {
+          oldPollStarted()
+          return new Promise(resolve => {
+            finishOldPoll = () => resolve({ sessions: [{ id: 'rt-a1', session_key: 'a1', status: 'working' }] })
+          })
+        }
+        return { sessions: [] }
+      }
+    })
+
+    queryClient.setQueryData(SESSIONS_KEY, initial)
+    queryClient.setQueryData(LIVE_KEY, working)
+    globalThis.__sssUseQuery = options => {
+      queries[options.queryKey[1]] = options
+      return { data: queryClient.getQueryData(options.queryKey), isPending: false, isError: false, refetch: () => undefined }
+    }
+
+    try {
+      const store = plugin.register(ctx)
+      store.observeLive(working, null)
+      const root = pane.render()
+      root.type(root.props)
+
+      // Start an older useLive poll and hold its working response.
+      const oldPoll = queries.live.queryFn()
+      await pollInFlight
+
+      // A newer useSessions continuation observes idle, marks Unread, and user clears it.
+      const swept = await queries.sessions.queryFn()
+      queryClient.setQueryData(SESSIONS_KEY, swept)
+      assert.equal(store.unseen.get().has(key), true)
+      store.clearSeen(key, 'a1')
+      assert.equal(store.unseen.get().size, 0)
+
+      // Release the older useLive poll: it must return the fresher idle cache, not stale working.
+      finishOldPoll()
+      const staleResult = await oldPoll
+      queryClient.setQueryData(LIVE_KEY, staleResult)
+      assert.equal(staleResult.working.has(key), false, 'stale useLive must return fresher cached live snapshot')
+
+      const fresh = await queries.live.queryFn()
+      queryClient.setQueryData(LIVE_KEY, fresh)
+      assert.equal(store.unseen.get().has(key), false)
+    } finally {
+      globalThis.__sssUseQuery = savedUseQuery
+      Object.assign(host, savedHost)
+      queryClient.setQueryData(SESSIONS_KEY, savedSessions)
+      queryClient.setQueryData(LIVE_KEY, savedLive)
+    }
+  })
 })

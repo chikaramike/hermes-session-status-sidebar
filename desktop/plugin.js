@@ -1271,19 +1271,30 @@ function rowReadWatermark(rows, key) {
     return 0
   }
 
+  let max = 0
+
   for (const row of rows) {
-    if (rowKey(row) === key) {
-      return readWatermark(row)
+    let matched = rowKey(row) === key
+
+    if (!matched) {
+      for (const id of rowAliases(row)) {
+        if (scopedKey(row.connection_id, row.profile, id) === key) {
+          matched = true
+          break
+        }
+      }
     }
 
-    for (const id of rowAliases(row)) {
-      if (scopedKey(row.connection_id, row.profile, id) === key) {
-        return readWatermark(row)
+    if (matched) {
+      const mark = readWatermark(row)
+
+      if (mark > max) {
+        max = mark
       }
     }
   }
 
-  return 0
+  return max
 }
 
 /**
@@ -1657,7 +1668,30 @@ function createStore(ctx) {
   const unseen = atom(new Set(Array.isArray(savedUnseen) ? savedUnseen.filter(key => typeof key === 'string' && key.split('\n').length === 3) : []))
   const unseenMeta = new Map()
   let clock = 0
+  let liveClock = 0
+  let appliedFullLiveSeq = 0
+  let maxAppliedLiveSeq = 0
+  const appliedOwnerLiveSeq = new Map()
+  const workingFloorByKey = new Map()
   let lastActive = null
+
+  const recordWorkingFloor = keys => {
+    if (!keys?.size) {
+      return
+    }
+
+    const floor = ++liveClock
+
+    for (const key of keys) {
+      workingFloorByKey.delete(key)
+      workingFloorByKey.set(key, floor)
+    }
+
+    while (workingFloorByKey.size > UNSEEN_MAX) {
+      const oldest = workingFloorByKey.keys().next().value
+      workingFloorByKey.delete(oldest)
+    }
+  }
 
   const setUnseen = next => {
     if (next !== unseen.get()) {
@@ -1675,10 +1709,53 @@ function createStore(ctx) {
     beginFetch() {
       return ++clock
     },
-    /** Feed each live poll: chats that stopped working while you were elsewhere become unseen. */
+    /** Capture a monotonic sequence before starting a live status read. */
+    beginLive() {
+      return ++liveClock
+    },
+    /**
+     * Feed each live poll: chats that stopped working while you were elsewhere
+     * become unseen. When `options.liveSeq` is supplied, snapshots started
+     * before a newer applied live read are ignored (returns `false`) so an
+     * out-of-order sweep or poll cannot overwrite fresher status or resurrect
+     * cleared Unread marks. Returns the effective snapshot when applied.
+     */
     observeLive(active, focusedKey, options) {
+      const liveSeq = options?.liveSeq
+      const ownerKey = options?.ownerKey
+
+      if (liveSeq != null) {
+        const floor = ownerKey ? Math.max(appliedFullLiveSeq, appliedOwnerLiveSeq.get(ownerKey) ?? 0) : maxAppliedLiveSeq
+
+        if (liveSeq <= floor) {
+          return false
+        }
+      }
+
+      let effective = active
+
+      if (liveSeq != null && active?.working?.size && workingFloorByKey.size > 0) {
+        const staleKeys = new Set()
+
+        for (const key of active.working) {
+          const floor = workingFloorByKey.get(key)
+
+          if (floor != null) {
+            if (floor > liveSeq) {
+              staleKeys.add(key)
+            } else {
+              workingFloorByKey.delete(key)
+            }
+          }
+        }
+
+        if (staleKeys.size > 0) {
+          effective = dropWorkingKeys(active, staleKeys)
+        }
+      }
+
       const previous = unseen.get()
-      const next = nextUnseen(previous, lastActive, active, focusedKey)
+      const next = nextUnseen(previous, lastActive, effective, focusedKey)
 
       for (const key of previous) {
         if (!next.has(key)) {
@@ -1688,13 +1765,29 @@ function createStore(ctx) {
 
       for (const key of next) {
         if (!previous.has(key)) {
-          const seq = options?.fetchSeq != null ? options.fetchSeq - 1 : ++clock
-          unseenMeta.set(key, { seq, baseline: rowReadWatermark(options?.baselineRows, key) })
+          // Never backdate a newly observed completion before an earlier list
+          // snapshot; only a list read started strictly after this observation
+          // with an advanced last_read_at watermark can clear it.
+          unseenMeta.set(key, { seq: ++clock, baseline: rowReadWatermark(options?.baselineRows, key) })
         }
       }
 
       setUnseen(next)
-      lastActive = active
+      lastActive = effective
+
+      if (liveSeq != null) {
+        if (ownerKey) {
+          appliedOwnerLiveSeq.set(ownerKey, liveSeq)
+        } else {
+          appliedFullLiveSeq = liveSeq
+        }
+
+        if (liveSeq > maxAppliedLiveSeq) {
+          maxAppliedLiveSeq = liveSeq
+        }
+      }
+
+      return effective
     },
     /** A finished turn (message.complete) from `ownerKey`'s gateway for a chat you are not in. */
     markFinished(runtimeId, focusedKey, ownerKey, baselineRows) {
@@ -1703,7 +1796,9 @@ function createStore(ctx) {
       if (key && (!ownerKey || ownerOfKey(key) === ownerKey)) {
         // Drop from lastActive.working so a pending idle poll will not re-add
         // this same completion after it is focused or manually cleared.
-        lastActive = dropWorkingKeys(lastActive, new Set([key]))
+        const finished = new Set([key])
+        lastActive = dropWorkingKeys(lastActive, finished)
+        recordWorkingFloor(finished)
 
         if (key !== focusedKey && !unseen.get().has(key)) {
           unseenMeta.set(key, { seq: ++clock, baseline: rowReadWatermark(baselineRows, key) })
@@ -1726,7 +1821,9 @@ function createStore(ctx) {
 
       if (target) {
         unseenMeta.delete(target)
-        lastActive = dropWorkingKeys(lastActive, new Set([target]))
+        const cleared = new Set([target])
+        lastActive = dropWorkingKeys(lastActive, cleared)
+        recordWorkingFloor(cleared)
         const next = new Set(unseen.get())
         next.delete(target)
         setUnseen(next)
@@ -1748,6 +1845,7 @@ function createStore(ctx) {
         }
 
         lastActive = dropWorkingKeys(lastActive, removed)
+        recordWorkingFloor(removed)
         setUnseen(next)
       }
     },
@@ -1757,6 +1855,7 @@ function createStore(ctx) {
 
       if (previous.size > 0) {
         lastActive = dropWorkingKeys(lastActive, previous)
+        recordWorkingFloor(previous)
         unseenMeta.clear()
         setUnseen(new Set())
       }
@@ -2036,6 +2135,7 @@ export async function refreshOwnerList(api, client, ownerKey, options) {
       })
     }
 
+    let liveSeq = options.beginLive?.()
     let ownerLive = await readLive(patched)
     let fresh = client.getQueryData(SESSIONS_KEY)
     let freshOwner = fresh?.agents?.[ownerKey]
@@ -2050,6 +2150,7 @@ export async function refreshOwnerList(api, client, ownerKey, options) {
     // If another owner's list changed while we awaited, re-read once against the
     // final rows so cross-owner attribution and ambiguity reflect both updates.
     if (fresh !== latest && ownerLive) {
+      liveSeq = options.beginLive?.()
       ownerLive = await readLive(patched)
       fresh = client.getQueryData(SESSIONS_KEY)
       freshOwner = fresh?.agents?.[ownerKey]
@@ -2064,8 +2165,12 @@ export async function refreshOwnerList(api, client, ownerKey, options) {
 
     if (ownerLive) {
       const merged = mergeOwnerLive(client.getQueryData(LIVE_KEY), freshOwner.key, ownerLive)
-      options.observeLive?.(merged, patched, { baselineRows: beforeRows, fetchSeq })
-      client.setQueryData(LIVE_KEY, merged)
+      const baselineRows = [...(beforeRows ?? []), ...(patched?.rows ?? [])]
+      const applied = options.observeLive?.(merged, patched, { baselineRows, liveSeq, ownerKey: freshOwner.key })
+
+      if (applied !== false) {
+        client.setQueryData(LIVE_KEY, applied && typeof applied === 'object' ? applied : merged)
+      }
     }
   }
 
@@ -2092,8 +2197,12 @@ function useSessions(store) {
 
       try {
         if (store && previous && queryClient.getQueryData(LIVE_KEY) && hasNewVisibleRows(previous, next)) {
-          const active = await fetchLive(store, next, false, { baselineRows: previous.rows, fetchSeq })
-          queryClient.setQueryData(LIVE_KEY, active)
+          const baselineRows = [...(previous.rows ?? []), ...(next?.rows ?? [])]
+          const active = await fetchLive(store, next, false, { baselineRows, staleFallback: true })
+
+          if (active) {
+            queryClient.setQueryData(LIVE_KEY, active)
+          }
         }
       } finally {
         store?.reconcileRead?.(next?.rows, fetchSeq)
@@ -2109,13 +2218,18 @@ function useSessions(store) {
 /** The live query function: read the open gateway, then feed the unseen tracker. */
 async function fetchLive(store, sessions, retain = true, options) {
   const data = sessions ?? queryClient.getQueryData(SESSIONS_KEY)
+  const liveSeq = store.beginLive?.()
   const active = await loadLiveFor(data, store.prefs.get(), retain)
-  store.observeLive(active, currentKeyFor(data), {
+  const applied = store.observeLive(active, currentKeyFor(data), {
     baselineRows: options?.baselineRows ?? data?.rows,
-    fetchSeq: options?.fetchSeq
+    liveSeq
   })
 
-  return active
+  if (applied === false) {
+    return options?.staleFallback ? null : (queryClient.getQueryData(LIVE_KEY) ?? active)
+  }
+
+  return applied && typeof applied === 'object' ? applied : active
 }
 
 function useLive(store, enabled = true) {
@@ -2555,18 +2669,30 @@ export function fetchFresh(client, queryKey, queryFn) {
 export async function openNextNeedsYou(store, t, client = queryClient) {
   try {
     const previous = client?.getQueryData?.(SESSIONS_KEY)
-    const fetchSeq = store.beginFetch?.()
-    const sessions = await fetchFresh(client, SESSIONS_KEY, loadSessions)
     let active
 
-    try {
-      active = await fetchFresh(client, LIVE_KEY, () =>
-        fetchLive(store, sessions, false, { baselineRows: previous?.rows, fetchSeq })
-      )
-    } catch {
-      active = undefined
-    } finally {
-      store.reconcileRead?.(sessions?.rows, fetchSeq)
+    // When cached owners and rows already exist, read live status first so any
+    // working -> idle transition is observed before `fetchSeq` starts and can
+    // be reconciled against the fresh persisted list without backdating.
+    if (previous) {
+      try {
+        active = await fetchFresh(client, LIVE_KEY, () => fetchLive(store, previous, false))
+      } catch {
+        active = undefined
+      }
+    }
+
+    const fetchSeq = store.beginFetch?.()
+    const sessions = await fetchFresh(client, SESSIONS_KEY, loadSessions)
+    store.reconcileRead?.(sessions?.rows, fetchSeq)
+
+    if (!previous || (active !== undefined && hasNewVisibleRows(previous, sessions))) {
+      try {
+        const baselineRows = previous ? [...(previous.rows ?? []), ...(sessions?.rows ?? [])] : sessions?.rows
+        active = await fetchFresh(client, LIVE_KEY, () => fetchLive(store, sessions, false, { baselineRows }))
+      } catch {
+        active = active ?? undefined
+      }
     }
 
     const live = buildLive(active, store.errored.get(), host.state.busyBySession.get(), store.unseen.get())
@@ -2635,6 +2761,7 @@ export default {
           openOwner: openOwnerFor,
           readLocal: () => store.prefs.get().readLocal === true,
           beginFetch: () => store.beginFetch(),
+          beginLive: () => store.beginLive(),
           observeLive: (active, data, options) => store.observeLive(active, currentKeyFor(data), options),
           reconcileRead: (rows, fetchSeq) => store.reconcileRead(rows, fetchSeq)
         }),

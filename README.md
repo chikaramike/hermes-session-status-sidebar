@@ -77,6 +77,7 @@ Known limits in the beta:
 - Live status (Needs input, Working) comes from the agent open in this window and from agents on remote (URL) connections. Agents on SSH or cloud connections, and on this device unless you turn that on in the status menu, show Status unavailable.
 - If two agents hold the same chat id (a copied or imported chat), those rows show Status unavailable.
 - Each agent's list reads up to 500 created chats, so very old chats beyond that are not listed.
+- During overlapping list refreshes, a new working chat can temporarily disappear or be marked Unread; this corrects after a later successful chat-list refresh includes it and live status is read again.
 - It is a beta: expect rough edges, and check a chat itself before acting on a status.
 
 Feedback: open an issue with the [Beta feedback](https://github.com/chikaramike/hermes-session-status-sidebar/issues/new?template=beta-feedback.yml) form. Include your Hermes version, OS, and whether you use Desktop or the Webapp. Use made-up names in screenshots and remove chat content you do not want to share; this repository is public.

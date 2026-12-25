@@ -2323,8 +2323,10 @@ export async function refreshOwnerList(api, client, ownerKey, options) {
         patched = patchOwnerRows(fresh, freshOwner, page.sessions)
         finalOwner = freshOwner
 
-        if (ownerLive) {
-          applyMerged(ownerLive, liveSeq)
+        // Overtaken twice: the newer poll never saw this row, so publishing it
+        // would show a working chat as Idle. Leave it to the next list refresh.
+        if (ownerLive && !applyMerged(ownerLive, liveSeq)) {
+          return false
         }
       }
     }

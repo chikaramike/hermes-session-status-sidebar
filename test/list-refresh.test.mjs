@@ -1811,4 +1811,128 @@ describe('new-chat live sync', () => {
       queryClient.setQueryData(LIVE_KEY, savedLive)
     }
   })
+
+  // A targeted read finds a-new, which is Working throughout. A full poll on the
+  // unpatched rows finishes during the first targeted live read, and another one
+  // during the retry, so both targeted results are rejected. Then runs `check`.
+  async function withRefreshOvertakenTwice(check) {
+    const { host, queryClient } = await import('@hermes/plugin-sdk')
+    const savedHost = { ...host }
+    const savedSessions = queryClient.getQueryData(SESSIONS_KEY)
+    const savedLive = queryClient.getQueryData(LIVE_KEY)
+    const savedUseQuery = globalThis.__sssUseQuery
+    const queries = {}
+    let pane = null
+    const storage = new Map()
+    const ctx = {
+      i18n: { register: () => undefined, t: key => key },
+      storage: { get: key => storage.get(key), set: (key, value) => storage.set(key, value) },
+      onDispose: () => undefined,
+      onEvent: () => () => undefined,
+      register: entry => {
+        if (entry.id === 'panel') pane = entry
+      },
+      setTimeout: () => () => undefined
+    }
+
+    const answer = { sessions: [{ id: 'rt-new', session_key: 'a-new', status: 'working' }] }
+    const gate = () => {
+      const g = {}
+      g.started = new Promise(resolve => (g.start = resolve))
+      g.answered = new Promise(resolve => (g.release = () => resolve(answer)))
+      return g
+    }
+    // Live reads 1 and 3 are the targeted read and its retry; 2 and 4 are the full polls.
+    const gates = { 1: gate(), 3: gate() }
+    let liveCalls = 0
+
+    Object.assign(host, {
+      state: { ...host.state, gatewayProfile: { get: () => 'atlas' }, profile: { get: () => 'atlas' }, connectionId: { get: () => 'local' } },
+      agents: async () => ({ agents: [{ connectionId: 'local', connectionKind: 'local', profile: 'atlas' }], primaryConnectionId: 'local' }),
+      profileRoutes: async () => [],
+      listPersistedSessions: async () => ({ sessions: [row('a1', ATLAS), row('a-new', ATLAS)] }),
+      request: async method => {
+        if (method === 'profiles.list') return { profiles: [] }
+        liveCalls += 1
+        const held = gates[liveCalls]
+        if (!held) return answer
+        held.start()
+        return held.answered
+      }
+    })
+
+    const empty = {
+      byRuntime: {},
+      models: {},
+      waiting: new Set(),
+      working: new Set(),
+      covered: new Set([ATLAS.key]),
+      failed: new Map(),
+      ambiguous: new Set()
+    }
+    queryClient.setQueryData(SESSIONS_KEY, { rows: [row('a1', ATLAS)], agents: { [ATLAS.key]: ATLAS }, unavailable: [] })
+    queryClient.setQueryData(LIVE_KEY, empty)
+    globalThis.__sssUseQuery = options => {
+      queries[options.queryKey[1]] = options
+      return { data: queryClient.getQueryData(options.queryKey), isPending: false, isError: false, refetch: () => undefined }
+    }
+
+    try {
+      const store = plugin.register(ctx)
+      store.observeLive(empty, null, { liveSeq: store.beginLive() })
+      const root = pane.render()
+      root.type(root.props)
+
+      const refresh = () =>
+        refreshOwnerList(host, queryClient, ATLAS.key, {
+          syncLive: true,
+          openOwner: () => ATLAS,
+          readLocal: () => false,
+          beginFetch: () => store.beginFetch(),
+          beginLive: () => store.beginLive(),
+          observeLive: (active, data, options) => store.observeLive(active, null, options),
+          reconcileRead: (rows, fetchSeq) => store.reconcileRead(rows, fetchSeq)
+        })
+      // The new chat's visible status, or null while its row is not listed.
+      const status = () => {
+        const found = queryClient.getQueryData(SESSIONS_KEY).rows.find(r => r.id === 'a-new')
+        return found ? statusBucket(found, buildLive(queryClient.getQueryData(LIVE_KEY), new Set(), {}, store.unseen.get())) : null
+      }
+      const unseen = () => store.unseen.get().has('local\natlas\na-new')
+
+      const pending = refresh()
+      for (const held of [gates[1], gates[3]]) {
+        await held.started
+        queryClient.setQueryData(LIVE_KEY, await queries.live.queryFn())
+        held.release()
+      }
+      const result = await pending
+      assert.equal(liveCalls, 4, 'one retry only: two targeted reads and two full polls')
+
+      await check({ queries, queryClient, refresh, result, status, unseen })
+    } finally {
+      globalThis.__sssUseQuery = savedUseQuery
+      Object.assign(host, savedHost)
+      queryClient.setQueryData(SESSIONS_KEY, savedSessions)
+      queryClient.setQueryData(LIVE_KEY, savedLive)
+    }
+  }
+
+  test('a targeted refresh overtaken twice never shows a new working chat as Idle, and the next refresh lists it', () =>
+    withRefreshOvertakenTwice(async ({ refresh, result, status, unseen }) => {
+      assert.ok([null, 'working'].includes(status()), `row must be absent or Working, got ${status()}`)
+      assert.equal(result, status() !== null, 'the return value says whether the row was published')
+      assert.equal(unseen(), false)
+
+      assert.equal(await refresh(), true)
+      assert.equal(status(), 'working')
+      assert.equal(unseen(), false)
+    }))
+
+  test('a full sweep after a targeted refresh overtaken twice lists the new chat as Working', () =>
+    withRefreshOvertakenTwice(async ({ queries, queryClient, status, unseen }) => {
+      queryClient.setQueryData(SESSIONS_KEY, await queries.sessions.queryFn())
+      assert.equal(status(), 'working')
+      assert.equal(unseen(), false)
+    }))
 })

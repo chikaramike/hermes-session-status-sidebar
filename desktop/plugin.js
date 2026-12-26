@@ -196,7 +196,10 @@ export function isMessagingRow(row) {
   return MESSAGING_SOURCES.has(normalizeSource(row.source))
 }
 
-export const GROUP_MODES = Object.freeze(['sessions', 'projects', 'agents'])
+export const GROUP_MODES = Object.freeze(['sessions', 'pinned', 'projects', 'agents'])
+
+/** Whether the stored session row is pinned on its gateway. */
+export const isPinnedRow = row => Boolean(row?.pinned)
 
 /** One agent = one profile on one connection (the same profile name can live on two machines). */
 export const agentKey = (connectionId, profile) => `agent:${connectionId || 'local'}:${profile}`
@@ -204,6 +207,10 @@ export const agentKey = (connectionId, profile) => `agent:${connectionId || 'loc
 function groupIdentity(row, mode) {
   if (mode === 'sessions') {
     return { key: 'all', kind: 'all' }
+  }
+
+  if (mode === 'pinned') {
+    return { key: 'pinned', kind: 'pinned' }
   }
 
   if (isMessagingRow(row)) {
@@ -222,17 +229,21 @@ function groupIdentity(row, mode) {
 }
 
 /**
- * Group sorted entries (from `sortRows`) by agent, project, or one flat list.
- * Entries keep their sorted order inside a group. A group ranks by its most
- * urgent chat, then its latest activity, then key.
+ * Group sorted entries (from `sortRows`) by agent, project, or one flat list
+ * (`sessions` or `pinned`). Entries keep their sorted order inside a group. A
+ * group ranks by its most urgent chat, then its latest activity, then key.
  * @param {{ row: object, bucket: string, rank: number }[]} sorted
- * @param {'sessions' | 'projects' | 'agents'} mode  Unknown values mean 'sessions'.
+ * @param {'sessions' | 'pinned' | 'projects' | 'agents'} mode  Unknown values mean 'sessions'.
  */
 export function groupRows(sorted, mode) {
   const resolved = GROUP_MODES.includes(mode) ? mode : 'sessions'
   const groups = new Map()
 
   for (const entry of sorted) {
+    if (resolved === 'pinned' && !isPinnedRow(entry.row)) {
+      continue
+    }
+
     const identity = groupIdentity(entry.row, resolved)
     let group = groups.get(identity.key)
 
@@ -1668,6 +1679,7 @@ export function buildView(rows, live, prefs) {
 
   return {
     total: sorted.length,
+    pinnedTotal: sorted.filter(entry => isPinnedRow(entry.row)).length,
     needsYou: sorted.filter(entry => NEEDS_YOU.has(entry.bucket)).length,
     // Needs input or Errored: the only counts that earn the amber "act now" tone.
     urgent: sorted.filter(entry => entry.bucket === 'needs-input' || entry.bucket === 'errored').length,
@@ -1687,6 +1699,10 @@ export function groupLabel(group, owners, projectNames, t) {
 
   if (group.kind === 'project') {
     return projectNames?.[group.projectId] || group.projectId || t('group.noProject')
+  }
+
+  if (group.kind === 'pinned') {
+    return t('group.pinned')
   }
 
   return group.kind === 'messaging' ? t('group.messaging') : t('group.all')
@@ -2025,6 +2041,7 @@ const EN = {
   group: {
     agents: 'Agents',
     sessions: 'Sessions',
+    pinned: 'Pinned',
     projects: 'Projects',
     noProject: 'No project',
     messaging: 'Messaging',
@@ -2068,7 +2085,9 @@ const EN = {
   loadError: 'Could not load chats.',
   retry: 'Try again',
   empty: 'No chats yet.',
+  emptyPinned: 'No pinned chats.',
   emptyFiltered: 'No chats match these filters.',
+  pinned: 'Pinned',
   untitled: 'Untitled chat',
   mainChat: label => `${label} (main chat)`,
   unavailable: {
@@ -2091,6 +2110,7 @@ const JA = {
   group: {
     agents: 'エージェント',
     sessions: 'セッション',
+    pinned: 'ピン留め',
     projects: 'プロジェクト',
     noProject: 'プロジェクトなし',
     messaging: 'メッセージング',
@@ -2134,7 +2154,9 @@ const JA = {
   loadError: 'チャットを読み込めませんでした。',
   retry: '再試行',
   empty: 'チャットはまだありません。',
+  emptyPinned: 'ピン留めされたチャットはありません。',
   emptyFiltered: 'この条件に合うチャットはありません。',
+  pinned: 'ピン留め',
   untitled: '無題のチャット',
   mainChat: label => `${label} (メインチャット)`,
   unavailable: {
@@ -2159,6 +2181,8 @@ const JA = {
 const CSS = `
 .sss-panel{display:flex;flex-direction:column;height:100%;min-height:0;font-size:12px;color:var(--ui-text-secondary)}
 .sss-header{display:flex;flex-direction:column;gap:6px;padding:8px;border-bottom:1px solid var(--ui-stroke-secondary)}
+.sss-tabs{width:100%;max-width:100%}
+.sss-tabs button{min-width:0;padding-inline:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .sss-header-row{display:flex;align-items:center;gap:6px;min-width:0}
 .sss-switch{display:flex;align-items:center;gap:6px;margin-left:auto;cursor:pointer;color:var(--ui-text-secondary);font-size:11px;white-space:nowrap}
 .sss-filter-item{display:flex;align-items:center;gap:6px}
@@ -2182,8 +2206,10 @@ const CSS = `
 .sss-row{display:flex;align-items:center;gap:8px;width:100%;padding:4px 6px;border-radius:4px;text-align:left}
 .sss-row:hover,.sss-row[data-current=true]{background:var(--chrome-action-hover)}
 .sss-row-text{display:flex;flex-direction:column;flex:1;min-width:0}
+.sss-row-title-line{display:flex;align-items:center;gap:4px;min-width:0}
 .sss-row-title,.sss-row-meta{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.sss-row-title{color:var(--ui-text-primary)}
+.sss-row-title{min-width:0;color:var(--ui-text-primary)}
+.sss-pin{flex-shrink:0;font-size:11px;color:var(--ui-text-quaternary)}
 .sss-row-meta{font-size:11px;color:var(--ui-text-quaternary)}
 .sss-swatches{padding:8px}
 .sss-count{cursor:pointer;border:0}
@@ -2545,6 +2571,7 @@ function Header({ prefs, store, needsYou, urgent = 0, unseenCount = 0, t }) {
     // No inner title: the tab already names the panel.
     children: [
       jsx(SegmentedControl, {
+        className: 'sss-tabs',
         options: GROUP_MODES.map(mode => ({ id: mode, label: t(`group.${mode}`) })),
         value: prefs.mode,
         onChange: mode => store.setPrefs({ mode }),
@@ -2747,12 +2774,13 @@ function RowStatus({ row, bucket, t }) {
   })
 }
 
-function RowBody({ entry, owner, model, projectName, showAgent, showProject, current, t, ...rest }) {
+function RowBody({ entry, owner, model, projectName, showAgent, showProject, showPin = false, current, t, ...rest }) {
   const { row, bucket } = entry
   const title = isMainChat(row) ? t('mainChat', owner?.label || row.profile) : row.title || row.preview || t('untitled')
   const meta = [showAgent ? owner?.label || row.profile : null, model, showProject ? projectName : null, isMessagingRow(row) ? row.source : null]
     .filter(Boolean)
     .join(' · ')
+  const pinned = showPin && isPinnedRow(row)
 
   return jsxs(RowButton, {
     ...rest,
@@ -2773,7 +2801,16 @@ function RowBody({ entry, owner, model, projectName, showAgent, showProject, cur
       }),
       jsxs('span', {
         className: 'sss-row-text',
-        children: [jsx('span', { className: 'sss-row-title', children: title }), meta && jsx('span', { className: 'sss-row-meta', children: meta })]
+        children: [
+          jsxs('span', {
+            className: 'sss-row-title-line',
+            children: [
+              jsx('span', { className: 'sss-row-title', children: title }),
+              pinned && jsx(Codicon, { name: 'pinned', className: 'sss-pin', title: t('pinned') })
+            ]
+          }),
+          meta && jsx('span', { className: 'sss-row-meta', children: meta })
+        ]
       }),
       jsx(RowStatus, { row, bucket, t })
     ]
@@ -2781,6 +2818,7 @@ function RowBody({ entry, owner, model, projectName, showAgent, showProject, cur
 }
 
 function Group({ group, mode, owners, projectNames, liveModels, collapsed, store, unseen, currentKey, t }) {
+  const flat = mode === 'sessions' || mode === 'pinned'
   const rows = group.entries.map(entry => {
     const key = rowKey(entry.row)
     const owner = owners[agentKey(entry.row.connection_id, entry.row.profile)]
@@ -2792,10 +2830,11 @@ function Group({ group, mode, owners, projectNames, liveModels, collapsed, store
         owner,
         store,
         unseen,
-        model: mode === 'sessions' ? formatModelName(liveModels?.[key] || entry.row.model || owner?.model) : null,
+        model: flat ? formatModelName(liveModels?.[key] || entry.row.model || owner?.model) : null,
         projectName: projectNames[entry.row.project_id] || null,
         showAgent: mode !== 'agents' || group.kind === 'messaging',
         showProject: mode !== 'projects' || group.kind === 'messaging',
+        showPin: mode !== 'pinned',
         current: currentKey === key,
         t
       },
@@ -2803,7 +2842,7 @@ function Group({ group, mode, owners, projectNames, liveModels, collapsed, store
     )
   })
 
-  if (mode === 'sessions') {
+  if (flat) {
     return jsx('div', { className: 'sss-group', children: rows })
   }
 
@@ -2860,6 +2899,8 @@ function Panel({ store }) {
     })
   } else if (view.total === 0) {
     body = jsx('div', { className: 'sss-note', children: t('empty') })
+  } else if (prefs.mode === 'pinned' && view.pinnedTotal === 0) {
+    body = jsx('div', { className: 'sss-note', children: t('emptyPinned') })
   } else if (view.groups.length === 0) {
     body = jsx('div', { className: 'sss-note', children: t('emptyFiltered') })
   } else {

@@ -213,6 +213,24 @@ describe('groupRows', () => {
       }
     }
   })
+
+  test('pinned mode keeps only pinned rows in one flat status-sorted group', () => {
+    const rows = [
+      row({ id: 'idle-pinned', pinned: true, last_active: 300 }),
+      row({ id: 'working-unpinned', pinned: false, last_active: 400 }),
+      row({ id: 'unread-pinned', pinned: true, unread: true, last_active: 100 }),
+      row({ id: 'tg-pinned', pinned: true, source: 'telegram', last_active: 200 }),
+      row({ id: 'needs-pinned', pinned: true, last_active: 50 })
+    ]
+    const sorted = sortRows(rows, live({ needsInput: new Set(['needs-pinned']), busy: new Set(['working-unpinned']) }))
+    const groups = groupRows(sorted, 'pinned')
+
+    assert.equal(groups.length, 1)
+    assert.equal(groups[0].key, 'pinned')
+    assert.equal(groups[0].kind, 'pinned')
+    assert.deepEqual(ids(groups[0].entries), ['needs-pinned', 'unread-pinned', 'idle-pinned', 'tg-pinned'])
+    assert.deepEqual(groupRows(sortRows([row({ id: 'plain' })], live()), 'pinned'), [])
+  })
 })
 
 describe('listableRows', () => {

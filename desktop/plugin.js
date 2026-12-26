@@ -2423,6 +2423,11 @@ async function fetchLive(store, sessions, retain = true, options) {
 function useLive(store, enabled = true) {
   return useQuery({
     queryKey: LIVE_KEY,
+    // Idle and Unread ages refresh without their own timer only because each
+    // live poll returns new Set/Map references, so query-core notifies even
+    // when status is unchanged. If unchanged results are ever structurally
+    // shared or reused, ages will freeze silently and a 60 s clock (like
+    // core's useMinuteClock) will be needed.
     queryFn: () => fetchLive(store),
     // Wait for the chat list: before it loads there are no owners, so a read would mark every chat unknown.
     enabled,
@@ -2726,10 +2731,10 @@ export function idleAge(row, t, now = Date.now()) {
   }
 }
 
-/** The row's status label; Idle also says how long ago the chat was last active. */
+/** The row's status label; Idle and Unread also say how long ago the chat was last active. */
 function RowStatus({ row, bucket, t }) {
   const label = t(`status.${bucket}`)
-  const age = bucket === 'idle' ? idleAge(row, t) : null
+  const age = bucket === 'idle' || bucket === 'unread' ? idleAge(row, t) : null
 
   if (!age) {
     return jsx('span', { className: 'sss-row-status', children: label })
@@ -2737,7 +2742,8 @@ function RowStatus({ row, bucket, t }) {
 
   return jsxs('span', {
     className: 'sss-row-status',
-    children: [label, ' · ', jsx('time', { dateTime: age.iso, title: age.absolute, children: age.text })]
+    title: age.absolute,
+    children: [label, ' · ', jsx('time', { dateTime: age.iso, children: age.text })]
   })
 }
 

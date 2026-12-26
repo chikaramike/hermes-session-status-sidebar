@@ -480,7 +480,7 @@ describe('row dot follows the status label', () => {
   })
 })
 
-describe('time since last activity on Idle rows', () => {
+describe('time since last activity on Idle and Unread rows', () => {
   const NOW = Date.UTC(2026, 0, 20, 12)
   const DAY = 86400
   const ago = seconds => ({ last_active: NOW / 1000 - seconds })
@@ -522,23 +522,33 @@ describe('time since last activity on Idle rows', () => {
     assert.match(age.absolute, /Jan 19, 2026/)
   })
 
-  test('only Idle rows show it; every other status keeps its plain label', () => {
-    const { pane, dispose } = setup()
+  test('only Idle and Unread rows show it, with exact time on the whole status span and dateTime on time', () => {
+    const { pane, store, dispose } = setup()
     const threeDaysAgo = Date.now() / 1000 - 3 * DAY - 60
     const chat = (id, extra = {}) => ({
       id, title: id, message_count: 3, profile: 'atlas', connection_id: 'local', source: 'desktop', last_active: threeDaysAgo, ...extra
     })
+    store.errored.set(new Set(['agent:local:atlas\nrt-err']))
     queryState({
       sessions: {
         data: {
-          rows: [chat('wait'), chat('busy'), chat('new', { unread: true }), chat('far', { connection_id: 'harbor' }), chat('quiet'), chat('timeless', { last_active: 0 })],
+          rows: [
+            chat('wait'),
+            chat('err'),
+            chat('busy'),
+            chat('new', { unread: true }),
+            chat('timeless-unread', { unread: true, last_active: 0 }),
+            chat('far', { connection_id: 'harbor' }),
+            chat('quiet'),
+            chat('timeless', { last_active: 0 })
+          ],
           agents: OWNERS,
           unavailable: []
         }
       },
       live: {
         data: {
-          byRuntime: {},
+          byRuntime: { 'rt-err': 'local\natlas\nerr' },
           waiting: new Set(['local\natlas\nwait']),
           working: new Set(['local\natlas\nbusy']),
           covered: new Set(['agent:local:atlas']),
@@ -549,11 +559,15 @@ describe('time since last activity on Idle rows', () => {
     })
 
     const labels = {}
+    const statusSpans = {}
     const visit = node => {
       if (Array.isArray(node)) return node.forEach(visit)
       if (node == null || typeof node !== 'object') return
       if (node.type?.name === 'RowButton') {
-        labels[node.props.title] = walk(node.props.children.at(-1)).join('')
+        const statusNode = node.props.children.at(-1)
+        const rendered = typeof statusNode?.type === 'function' ? statusNode.type(statusNode.props) : statusNode
+        labels[node.props.title] = walk(rendered).join('')
+        statusSpans[node.props.title] = rendered
         return
       }
       if (typeof node.type === 'function') visit(node.type(node.props))
@@ -563,12 +577,32 @@ describe('time since last activity on Idle rows', () => {
 
     assert.deepEqual(labels, {
       wait: 'status.needs-input',
+      err: 'status.errored',
       busy: 'status.working',
-      new: 'status.unread',
+      new: 'status.unread · 3age.day',
+      'timeless-unread': 'status.unread',
       far: 'status.unknown',
       quiet: 'status.idle · 3age.day',
       timeless: 'status.idle'
     })
+
+    for (const id of ['quiet', 'new']) {
+      const span = statusSpans[id]
+      assert.equal(span.type, 'span')
+      assert.equal(span.props.className, 'sss-row-status')
+      assert.equal(typeof span.props.title, 'string', `${id} status span has exact-time title`)
+      assert.ok(span.props.title.length > 0)
+      const timeEl = span.props.children.find(child => child && typeof child === 'object' && child.type === 'time')
+      assert.ok(timeEl, `${id} renders a <time> element`)
+      assert.equal(typeof timeEl.props.dateTime, 'string')
+      assert.ok(timeEl.props.dateTime.endsWith('Z'))
+      assert.equal(timeEl.props.title, undefined, `${id} <time> does not duplicate title`)
+    }
+
+    for (const id of ['wait', 'err', 'busy', 'far', 'timeless', 'timeless-unread']) {
+      assert.equal(statusSpans[id].props.title, undefined, `${id} keeps no age tooltip`)
+    }
+
     dispose()
   })
 })

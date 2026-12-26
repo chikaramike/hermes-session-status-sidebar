@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { afterEach, describe, test } from 'node:test'
 
-import plugin, { buildLive, buildView, collectSessions, formatModelName, openOptions, sortRows } from '../desktop/plugin.js'
+import plugin, { buildLive, buildView, collectSessions, formatModelName, idleAge, openOptions, sortRows } from '../desktop/plugin.js'
 
 const FIXTURE = JSON.parse(readFileSync(new URL('./fixtures/sessions.json', import.meta.url), 'utf8'))
 const LISTED = FIXTURE.filter(r => r.message_count !== 0)
@@ -476,6 +476,99 @@ describe('row dot follows the status label', () => {
     const labels = rowText.filter(item => /^status\.[a-z-]+$/.test(item)).map(item => `dot:${item.slice(7)}`)
     assert.deepEqual(dots, labels, 'each row dot matches its label')
     assert.deepEqual([...new Set(dots)].sort(), ['dot:idle', 'dot:needs-input', 'dot:unknown', 'dot:unread'])
+    dispose()
+  })
+})
+
+describe('time since last activity on Idle rows', () => {
+  const NOW = Date.UTC(2026, 0, 20, 12)
+  const DAY = 86400
+  const ago = seconds => ({ last_active: NOW / 1000 - seconds })
+  const t = key => ({ 'age.now': 'now', 'age.minute': 'm', 'age.hour': 'h', 'age.day': 'd' })[key]
+
+  test('uses the coarsest unit, floored, and reads now under a minute', () => {
+    const cases = [
+      [0, 'now'],
+      [59, 'now'],
+      [60, '1m'],
+      [3599, '59m'],
+      [3600, '1h'],
+      [DAY - 1, '23h'],
+      [DAY, '1d'],
+      [5.9 * DAY, '5d'],
+      [400 * DAY, '400d']
+    ]
+
+    for (const [seconds, expected] of cases) {
+      assert.equal(idleAge(ago(seconds), t, NOW).text, expected, `${seconds}s`)
+    }
+  })
+
+  test('a clock behind the gateway reads now, never a negative age', () => {
+    assert.equal(idleAge(ago(-300), t, NOW).text, 'now')
+  })
+
+  test('falls back to started_at, and gives no age without a usable time', () => {
+    assert.equal(idleAge({ started_at: NOW / 1000 - 2 * DAY }, t, NOW).text, '2d')
+
+    for (const row of [{}, { last_active: 0 }, { last_active: null }, { last_active: 'soon' }, { last_active: -5 }, { last_active: 1e300 }]) {
+      assert.equal(idleAge(row, t, NOW), null, JSON.stringify(row))
+    }
+  })
+
+  test('carries the exact time for the tooltip', () => {
+    const age = idleAge(ago(DAY), t, NOW)
+    assert.equal(age.iso, '2026-01-19T12:00:00.000Z')
+    assert.match(age.absolute, /Jan 19, 2026/)
+  })
+
+  test('only Idle rows show it; every other status keeps its plain label', () => {
+    const { pane, dispose } = setup()
+    const threeDaysAgo = Date.now() / 1000 - 3 * DAY - 60
+    const chat = (id, extra = {}) => ({
+      id, title: id, message_count: 3, profile: 'atlas', connection_id: 'local', source: 'desktop', last_active: threeDaysAgo, ...extra
+    })
+    queryState({
+      sessions: {
+        data: {
+          rows: [chat('wait'), chat('busy'), chat('new', { unread: true }), chat('far', { connection_id: 'harbor' }), chat('quiet'), chat('timeless', { last_active: 0 })],
+          agents: OWNERS,
+          unavailable: []
+        }
+      },
+      live: {
+        data: {
+          byRuntime: {},
+          waiting: new Set(['local\natlas\nwait']),
+          working: new Set(['local\natlas\nbusy']),
+          covered: new Set(['agent:local:atlas']),
+          failed: new Map(),
+          ambiguous: new Set()
+        }
+      }
+    })
+
+    const labels = {}
+    const visit = node => {
+      if (Array.isArray(node)) return node.forEach(visit)
+      if (node == null || typeof node !== 'object') return
+      if (node.type?.name === 'RowButton') {
+        labels[node.props.title] = walk(node.props.children.at(-1)).join('')
+        return
+      }
+      if (typeof node.type === 'function') visit(node.type(node.props))
+      visit(node.props?.children)
+    }
+    visit(pane.render())
+
+    assert.deepEqual(labels, {
+      wait: 'status.needs-input',
+      busy: 'status.working',
+      new: 'status.unread',
+      far: 'status.unknown',
+      quiet: 'status.idle · 3age.day',
+      timeless: 'status.idle'
+    })
     dispose()
   })
 })

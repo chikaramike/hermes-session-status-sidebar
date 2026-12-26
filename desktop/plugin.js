@@ -14,6 +14,7 @@ import {
   atom,
   Badge,
   Button,
+  coarseElapsed,
   Codicon,
   ColorSwatches,
   ContextMenu,
@@ -30,6 +31,7 @@ import {
   DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
+  fmtDateTime,
   GlyphSpinner,
   host,
   KEYBINDS_AREA,
@@ -2037,6 +2039,12 @@ const EN = {
     draft: 'Draft',
     idle: 'Idle'
   },
+  age: {
+    now: 'now',
+    minute: 'm',
+    hour: 'h',
+    day: 'd'
+  },
   filter: {
     all: 'All statuses',
     some: (count, total) => `${count} of ${total} statuses`,
@@ -2096,6 +2104,12 @@ const JA = {
     unknown: '状態不明',
     draft: '下書き',
     idle: '待機中'
+  },
+  age: {
+    now: 'たった今',
+    minute: '分',
+    hour: '時間',
+    day: '日'
   },
   filter: {
     all: 'すべての状態',
@@ -2691,6 +2705,42 @@ export function formatModelName(raw) {
     .join(' ')
 }
 
+/**
+ * How long ago a chat was last active, in the units core's Chats sidebar uses
+ * ("now" under a minute, then 5m, 3h, 12d), plus the exact time for the
+ * tooltip. Null when the row has no usable timestamp.
+ */
+export function idleAge(row, t, now = Date.now()) {
+  const at = new Date(activityTime(row) * 1000)
+
+  if (!(at.getTime() > 0)) {
+    return null
+  }
+
+  const { unit, value } = coarseElapsed(now - at.getTime())
+
+  return {
+    text: unit === 'second' ? t('age.now') : `${value}${t(`age.${unit}`)}`,
+    absolute: fmtDateTime.format(at),
+    iso: at.toISOString()
+  }
+}
+
+/** The row's status label; Idle also says how long ago the chat was last active. */
+function RowStatus({ row, bucket, t }) {
+  const label = t(`status.${bucket}`)
+  const age = bucket === 'idle' ? idleAge(row, t) : null
+
+  if (!age) {
+    return jsx('span', { className: 'sss-row-status', children: label })
+  }
+
+  return jsxs('span', {
+    className: 'sss-row-status',
+    children: [label, ' · ', jsx('time', { dateTime: age.iso, title: age.absolute, children: age.text })]
+  })
+}
+
 function RowBody({ entry, owner, model, projectName, showAgent, showProject, current, t, ...rest }) {
   const { row, bucket } = entry
   const title = isMainChat(row) ? t('mainChat', owner?.label || row.profile) : row.title || row.preview || t('untitled')
@@ -2719,7 +2769,7 @@ function RowBody({ entry, owner, model, projectName, showAgent, showProject, cur
         className: 'sss-row-text',
         children: [jsx('span', { className: 'sss-row-title', children: title }), meta && jsx('span', { className: 'sss-row-meta', children: meta })]
       }),
-      jsx('span', { className: 'sss-row-status', children: t(`status.${bucket}`) })
+      jsx(RowStatus, { row, bucket, t })
     ]
   })
 }

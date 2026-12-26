@@ -77,6 +77,18 @@ export const useQuery = options =>
     ? globalThis.__sssUseQuery(options)
     : { data: undefined, isPending: true, isError: false, refetch: noop }
 export const useValue = store => store.get()
+
+// Same buckets as the SDK's coarseElapsed (Hermes 1.0.0, src/lib/time.ts): coarsest unit, floored, never negative.
+export const coarseElapsed = deltaMs => {
+  const ms = Math.max(0, deltaMs)
+
+  if (ms >= 86_400_000) return { unit: 'day', value: Math.floor(ms / 86_400_000) }
+  if (ms >= 3_600_000) return { unit: 'hour', value: Math.floor(ms / 3_600_000) }
+  if (ms >= 60_000) return { unit: 'minute', value: Math.floor(ms / 60_000) }
+
+  return { unit: 'second', value: Math.floor(ms / 1000) }
+}
+export const fmtDateTime = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'UTC' })
 export const usePluginI18n = () => key => key
 
 export const Badge = component('Badge')

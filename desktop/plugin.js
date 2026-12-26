@@ -2086,6 +2086,7 @@ const EN = {
   retry: 'Try again',
   empty: 'No chats yet.',
   emptyPinned: 'No pinned chats.',
+  emptyPinnedFiltered: 'No pinned chats match these filters.',
   emptyFiltered: 'No chats match these filters.',
   pinned: 'Pinned',
   untitled: 'Untitled chat',
@@ -2155,6 +2156,7 @@ const JA = {
   retry: '再試行',
   empty: 'チャットはまだありません。',
   emptyPinned: 'ピン留めされたチャットはありません。',
+  emptyPinnedFiltered: 'この条件に合うピン留めされたチャットはありません。',
   emptyFiltered: 'この条件に合うチャットはありません。',
   pinned: 'ピン留め',
   untitled: '無題のチャット',
@@ -2182,7 +2184,8 @@ const CSS = `
 .sss-panel{display:flex;flex-direction:column;height:100%;min-height:0;font-size:12px;color:var(--ui-text-secondary)}
 .sss-header{display:flex;flex-direction:column;gap:6px;padding:8px;border-bottom:1px solid var(--ui-stroke-secondary)}
 .sss-tabs{width:100%;max-width:100%}
-.sss-tabs button{min-width:0;padding-inline:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sss-tabs button{min-width:0;padding-inline:2px}
+.sss-tab-label{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sss-header-row{display:flex;align-items:center;gap:6px;min-width:0}
 .sss-switch{display:flex;align-items:center;gap:6px;margin-left:auto;cursor:pointer;color:var(--ui-text-secondary);font-size:11px;white-space:nowrap}
 .sss-filter-item{display:flex;align-items:center;gap:6px}
@@ -2209,7 +2212,7 @@ const CSS = `
 .sss-row-title-line{display:flex;align-items:center;gap:4px;min-width:0}
 .sss-row-title,.sss-row-meta{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sss-row-title{min-width:0;color:var(--ui-text-primary)}
-.sss-pin{flex-shrink:0;font-size:11px;color:var(--ui-text-quaternary)}
+.sss-pin{display:inline-flex;align-items:center;flex-shrink:0;color:var(--ui-text-quaternary)}
 .sss-row-meta{font-size:11px;color:var(--ui-text-quaternary)}
 .sss-swatches{padding:8px}
 .sss-count{cursor:pointer;border:0}
@@ -2572,7 +2575,11 @@ function Header({ prefs, store, needsYou, urgent = 0, unseenCount = 0, t }) {
     children: [
       jsx(SegmentedControl, {
         className: 'sss-tabs',
-        options: GROUP_MODES.map(mode => ({ id: mode, label: t(`group.${mode}`) })),
+        options: GROUP_MODES.map(mode => {
+          const text = t(`group.${mode}`)
+
+          return { id: mode, label: jsx('span', { className: 'sss-tab-label', title: text, children: text }) }
+        }),
         value: prefs.mode,
         onChange: mode => store.setPrefs({ mode }),
         sizing: 'equal'
@@ -2806,7 +2813,14 @@ function RowBody({ entry, owner, model, projectName, showAgent, showProject, sho
             className: 'sss-row-title-line',
             children: [
               jsx('span', { className: 'sss-row-title', children: title }),
-              pinned && jsx(Codicon, { name: 'pinned', className: 'sss-pin', title: t('pinned') })
+              pinned &&
+                jsx('span', {
+                  className: 'sss-pin',
+                  role: 'img',
+                  'aria-label': t('pinned'),
+                  title: t('pinned'),
+                  children: jsx(Codicon, { name: 'pinned', size: '0.6875rem' })
+                })
             ]
           }),
           meta && jsx('span', { className: 'sss-row-meta', children: meta })
@@ -2902,7 +2916,7 @@ function Panel({ store }) {
   } else if (prefs.mode === 'pinned' && view.pinnedTotal === 0) {
     body = jsx('div', { className: 'sss-note', children: t('emptyPinned') })
   } else if (view.groups.length === 0) {
-    body = jsx('div', { className: 'sss-note', children: t('emptyFiltered') })
+    body = jsx('div', { className: 'sss-note', children: t(prefs.mode === 'pinned' ? 'emptyPinnedFiltered' : 'emptyFiltered') })
   } else {
     body = view.groups.map(group =>
       jsx(Group, { group, mode: prefs.mode, owners, projectNames, liveModels: live.data?.models, collapsed, store, unseen, currentKey, t }, group.key)

@@ -239,7 +239,7 @@ describe('panel render', () => {
     assert.ok(!noPins.includes('emptyFiltered'))
     assert.ok(!noPins.includes('emptyPinnedFiltered'))
 
-    // With pinned chats -> flat list sorted by status (Unread before Idle), model + agent + project in subtitle, no pin icon inside Pinned tab.
+    // With pinned chats -> flat list sorted by status (Unread before Idle), model + agent + project in subtitle, pin icons kept inside Pinned tab too.
     queryState({
       sessions: { data: { rows, agents: OWNERS, unavailable: [] } },
       live: { data: live },
@@ -263,7 +263,7 @@ describe('panel render', () => {
     assert.ok(metaTexts[0].includes('Gemini 4 Neon'), 'Pinned tab shows model in subtitle')
     assert.ok(metaTexts[1].includes('Claude Sonnet 4.6') && metaTexts[1].includes('Garden app'))
 
-    // No pin icons inside Pinned tab.
+    // Pin icons are also shown inside the Pinned tab.
     const countPinIcons = root => {
       let count = 0
       const scan = node => {
@@ -276,7 +276,7 @@ describe('panel render', () => {
       scan(root)
       return count
     }
-    assert.equal(countPinIcons(pane.render()), 0, 'Pinned tab omits pin icons')
+    assert.equal(countPinIcons(pane.render()), 2, 'Pinned tab keeps pin icons on pinned rows')
 
     // Filtering out all pinned chats shows emptyPinnedFiltered (not emptyFiltered or emptyPinned).
     store.setPrefs({ buckets: ['needs-input'] })
@@ -300,7 +300,7 @@ describe('panel render', () => {
     assert.ok(needsYouWalk.includes('emptyPinnedFiltered'))
     assert.ok(!needsYouWalk.includes('emptyFiltered'))
 
-    // On Sessions, Projects, and Agents tabs, pinned rows render the accessible 11px pin wrapper
+    // On all four tabs (Sessions, Pinned, Projects, Agents), pinned rows render the accessible 11px pin wrapper
     // right after the title and unpinned rows do not.
     queryState({
       sessions: { data: { rows, agents: OWNERS, unavailable: [] } },
@@ -308,7 +308,7 @@ describe('panel render', () => {
       projects: { data: { 'garden-app': 'Garden app' } }
     })
     store.setPrefs({ buckets: null, needsYouOnly: false })
-    for (const mode of ['sessions', 'projects', 'agents']) {
+    for (const mode of ['sessions', 'pinned', 'projects', 'agents']) {
       store.setPrefs({ mode })
       const byTitle = {}
       const scanRows = node => {
@@ -339,7 +339,9 @@ describe('panel render', () => {
         assert.equal(icon.props.name, 'pinned')
         assert.equal(icon.props.size, '0.6875rem')
       }
-      assert.equal(byTitle['Unpinned waiting'].length, 1, `${mode}: unpinned row has no pin icon`)
+      if (mode !== 'pinned') {
+        assert.equal(byTitle['Unpinned waiting'].length, 1, `${mode}: unpinned row has no pin icon`)
+      }
     }
 
     dispose()

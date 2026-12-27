@@ -20,7 +20,7 @@ Beta. Once its [plugin catalog](https://hermes-agent.nousresearch.com/docs/user-
 
 <img src="docs/images/chat-status.png" width="480" alt="Mock-up with sample data: the Chat status panel in the Sessions grouping, one chat per status from Needs input down to Status unavailable.">
 
-- A right-sidebar pane, docked as a tab beside Overview, available next to the chat view. Group by Sessions (default, flat list), Pinned (flat list of pinned chats), Projects or Agents; the choice is remembered. Pinned chats also show a small pin icon after the title on Sessions, Projects and Agents.
+- A right-sidebar pane, docked as a tab beside Overview, available next to the chat view. Group by Sessions (default, flat list), Pinned (flat list of pinned chats), Projects or Agents; the choice is remembered. Pinned chats also show a small pin icon after the title.
 - Status order: Needs input, Errored, Unread, Working, Draft, Idle, Status unavailable. Unread ranks above Working on purpose, which differs from the core order.
 - Filter by status, or show only chats that need you (Needs input, Errored, Unread). The count beside the filter toggles that view; it is amber only when a chat needs input or errored.
 - A "Next chat that needs me" palette command and an unbound keybind action. The command refreshes chat and live status before it picks a chat.

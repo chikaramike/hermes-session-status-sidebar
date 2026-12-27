@@ -2781,13 +2781,13 @@ function RowStatus({ row, bucket, t }) {
   })
 }
 
-function RowBody({ entry, owner, model, projectName, showAgent, showProject, showPin = false, current, t, ...rest }) {
+function RowBody({ entry, owner, model, projectName, showAgent, showProject, current, t, ...rest }) {
   const { row, bucket } = entry
   const title = isMainChat(row) ? t('mainChat', owner?.label || row.profile) : row.title || row.preview || t('untitled')
   const meta = [showAgent ? owner?.label || row.profile : null, model, showProject ? projectName : null, isMessagingRow(row) ? row.source : null]
     .filter(Boolean)
     .join(' · ')
-  const pinned = showPin && isPinnedRow(row)
+  const pinned = isPinnedRow(row)
 
   return jsxs(RowButton, {
     ...rest,
@@ -2848,7 +2848,6 @@ function Group({ group, mode, owners, projectNames, liveModels, collapsed, store
         projectName: projectNames[entry.row.project_id] || null,
         showAgent: mode !== 'agents' || group.kind === 'messaging',
         showProject: mode !== 'projects' || group.kind === 'messaging',
-        showPin: mode !== 'pinned',
         current: currentKey === key,
         t
       },

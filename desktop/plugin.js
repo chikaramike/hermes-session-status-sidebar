@@ -2212,7 +2212,7 @@ const CSS = `
 .sss-row-title-line{display:flex;align-items:center;gap:4px;min-width:0}
 .sss-row-title,.sss-row-meta{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sss-row-title{min-width:0;color:var(--ui-text-primary)}
-.sss-pin{display:inline-flex;align-items:center;flex-shrink:0;color:var(--ui-text-quaternary)}
+.sss-pin{display:inline-flex;align-items:center;flex-shrink:0;color:var(--portal-text-danger,var(--ui-red))}
 .sss-row-meta{font-size:11px;color:var(--ui-text-quaternary)}
 .sss-swatches{padding:8px}
 .sss-count{cursor:pointer;border:0}

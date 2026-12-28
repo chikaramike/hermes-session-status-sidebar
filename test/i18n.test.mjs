@@ -35,9 +35,12 @@ test('every status and group mode has a label in each locale', () => {
     for (const bucket of STATUS_ORDER) {
       assert.equal(typeof leaf(bundle, `status.${bucket}`), 'string', `${locale} status.${bucket}`)
     }
-    for (const mode of ['agents', 'sessions', 'projects', 'noProject', 'messaging', 'all']) {
+    for (const mode of ['agents', 'sessions', 'pinned', 'projects', 'noProject', 'messaging', 'all']) {
       assert.equal(typeof leaf(bundle, `group.${mode}`), 'string', `${locale} group.${mode}`)
     }
+    assert.equal(typeof bundle.emptyPinned, 'string', `${locale} emptyPinned`)
+    assert.equal(typeof bundle.emptyPinnedFiltered, 'string', `${locale} emptyPinnedFiltered`)
+    assert.equal(typeof bundle.pinned, 'string', `${locale} pinned`)
   }
 })
 

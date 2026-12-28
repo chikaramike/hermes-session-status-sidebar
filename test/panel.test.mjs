@@ -5,19 +5,20 @@ import { DEFAULT_PREFS, GROUP_MODES, groupLabel, nextNeedsYou, normalizePrefs, S
 
 describe('normalizePrefs', () => {
   test('defaults: Sessions first, all statuses, not Needs you only, local reads off', () => {
-    assert.deepEqual(GROUP_MODES, ['sessions', 'projects', 'agents'])
+    assert.deepEqual(GROUP_MODES, ['sessions', 'pinned', 'projects', 'agents'])
     assert.deepEqual(DEFAULT_PREFS, { mode: 'sessions', buckets: null, needsYouOnly: false, readLocal: false })
     assert.deepEqual(normalizePrefs(undefined), DEFAULT_PREFS)
     assert.deepEqual(normalizePrefs('junk'), DEFAULT_PREFS)
   })
 
-  test('keeps valid values (including saved Agents or Projects) and drops unknown ones', () => {
+  test('keeps valid values (including saved Pinned, Agents or Projects) and drops unknown ones', () => {
     assert.deepEqual(normalizePrefs({ mode: 'projects', buckets: ['unread', 'nope', 'working', 'unread'], needsYouOnly: true, extra: 1 }), {
       mode: 'projects',
       buckets: ['unread', 'working'],
       needsYouOnly: true,
       readLocal: false
     })
+    assert.equal(normalizePrefs({ mode: 'pinned' }).mode, 'pinned')
     assert.equal(normalizePrefs({ mode: 'agents' }).mode, 'agents')
     assert.equal(normalizePrefs({ readLocal: true }).readLocal, true)
     assert.equal(normalizePrefs({ readLocal: 'yes' }).readLocal, false)
@@ -53,10 +54,11 @@ describe('groupLabel', () => {
     assert.equal(groupLabel({ kind: 'agent', key: 'agent:local:ghost', profile: 'ghost' }, owners, {}, t), 'ghost')
   })
 
-  test('projects: name, else id, else No project; messaging and all', () => {
+  test('projects: name, else id, else No project; pinned, messaging and all', () => {
     assert.equal(groupLabel({ kind: 'project', projectId: 'p1' }, owners, { p1: 'Garden app' }, t), 'Garden app')
     assert.equal(groupLabel({ kind: 'project', projectId: 'p2' }, owners, {}, t), 'p2')
     assert.equal(groupLabel({ kind: 'project', projectId: null }, owners, {}, t), 'group.noProject')
+    assert.equal(groupLabel({ kind: 'pinned' }, owners, {}, t), 'group.pinned')
     assert.equal(groupLabel({ kind: 'messaging' }, owners, {}, t), 'group.messaging')
     assert.equal(groupLabel({ kind: 'all' }, owners, {}, t), 'group.all')
   })

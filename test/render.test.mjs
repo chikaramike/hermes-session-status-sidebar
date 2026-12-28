@@ -132,19 +132,32 @@ describe('panel render', () => {
     dispose()
   })
 
-  test('tab order is Sessions, Projects, Agents with Sessions selected by default and saved prefs preserved', () => {
+  test('tab order is Sessions, Pinned, Projects, Agents with Sessions selected by default and saved prefs preserved', () => {
     const fresh = setup()
     const control = findComponent(fresh.pane.render(), 'SegmentedControl')
     assert.ok(control)
-    assert.deepEqual(control.props.options.map(o => o.id), ['sessions', 'projects', 'agents'])
+    assert.deepEqual(control.props.options.map(o => o.id), ['sessions', 'pinned', 'projects', 'agents'])
+    assert.deepEqual(
+      control.props.options.map(o => ({ className: o.label.props.className, title: o.label.props.title, text: o.label.props.children })),
+      ['sessions', 'pinned', 'projects', 'agents'].map(mode => ({
+        className: 'sss-tab-label',
+        title: `group.${mode}`,
+        text: `group.${mode}`
+      }))
+    )
     assert.equal(control.props.value, 'sessions')
     fresh.dispose()
 
     const saved = setup({ 'prefs.v1': { mode: 'agents', buckets: null, needsYouOnly: false, readLocal: false } })
     const savedControl = findComponent(saved.pane.render(), 'SegmentedControl')
-    assert.deepEqual(savedControl.props.options.map(o => o.id), ['sessions', 'projects', 'agents'])
+    assert.deepEqual(savedControl.props.options.map(o => o.id), ['sessions', 'pinned', 'projects', 'agents'])
     assert.equal(savedControl.props.value, 'agents')
     saved.dispose()
+
+    const savedPinned = setup({ 'prefs.v1': { mode: 'pinned', buckets: null, needsYouOnly: false, readLocal: false } })
+    const pinnedControl = findComponent(savedPinned.pane.render(), 'SegmentedControl')
+    assert.equal(pinnedControl.props.value, 'pinned')
+    savedPinned.dispose()
   })
 
   test('error state offers a retry', () => {
@@ -190,6 +203,147 @@ describe('panel render', () => {
     store.setPrefs({ mode: 'agents' })
     const collapsedRows = walk(pane.render()).filter(item => item === '<RowButton>').length
     assert.equal(collapsedRows, LISTED.length - LISTED.filter(r => ['telegram', 'discord'].includes(r.source)).length)
+    dispose()
+  })
+
+  test('Pinned tab shows only pinned chats sorted by status with model in subtitle and distinct empty states', () => {
+    const { pane, store, dispose } = setup()
+    const rows = [
+      { id: 'pin-idle', title: 'Pinned idle', pinned: true, message_count: 3, profile: 'atlas', connection_id: 'local', source: 'desktop', model: 'anthropic/claude-sonnet-4-6', project_id: 'garden-app', last_active: 300 },
+      { id: 'plain-wait', title: 'Unpinned waiting', pinned: false, message_count: 3, profile: 'atlas', connection_id: 'local', source: 'desktop', model: 'openai/gpt-5.4', last_active: 400 },
+      { id: 'pin-unread', title: 'Pinned unread', pinned: true, unread: true, message_count: 3, profile: 'wren', connection_id: 'harbor', source: 'desktop', model: 'google/gemini-4-neon', last_active: 200 }
+    ]
+    const live = {
+      byRuntime: {},
+      waiting: new Set(['local\natlas\nplain-wait']),
+      working: new Set(),
+      covered: new Set(['agent:local:atlas', 'agent:harbor:wren']),
+      failed: new Map(),
+      ambiguous: new Set()
+    }
+
+    // No pinned chats (including archived-pinned, which listableRows excludes) -> dedicated emptyPinned message.
+    queryState({
+      sessions: {
+        data: {
+          rows: [rows[1], { ...rows[0], id: 'pin-archived', archived: true }],
+          agents: OWNERS,
+          unavailable: []
+        }
+      },
+      live: { data: live }
+    })
+    store.setPrefs({ mode: 'pinned' })
+    const noPins = walk(pane.render())
+    assert.ok(noPins.includes('emptyPinned'))
+    assert.ok(!noPins.includes('emptyFiltered'))
+    assert.ok(!noPins.includes('emptyPinnedFiltered'))
+
+    // With pinned chats -> flat list sorted by status (Unread before Idle), model + agent + project in subtitle, pin icons kept inside Pinned tab too.
+    queryState({
+      sessions: { data: { rows, agents: OWNERS, unavailable: [] } },
+      live: { data: live },
+      projects: { data: { 'garden-app': 'Garden app' } }
+    })
+    const pinnedNodes = []
+    const collectRows = node => {
+      if (Array.isArray(node)) return node.forEach(collectRows)
+      if (node == null || typeof node !== 'object') return
+      if (node.type?.name === 'RowButton') {
+        pinnedNodes.push(node)
+        return
+      }
+      if (typeof node.type === 'function') collectRows(node.type(node.props))
+      collectRows(node.props?.children)
+    }
+    collectRows(pane.render())
+    assert.deepEqual(pinnedNodes.map(n => n.props.title), ['Pinned unread', 'Pinned idle'])
+    assert.ok(!walk(pane.render()).includes('<DisclosureCaret>'), 'Pinned tab is flat')
+    const metaTexts = pinnedNodes.map(n => walk(n).join(''))
+    assert.ok(metaTexts[0].includes('Gemini 4 Neon'), 'Pinned tab shows model in subtitle')
+    assert.ok(metaTexts[1].includes('Claude Sonnet 4.6') && metaTexts[1].includes('Garden app'))
+
+    // Pin icons are also shown inside the Pinned tab.
+    const countPinIcons = root => {
+      let count = 0
+      const scan = node => {
+        if (Array.isArray(node)) return node.forEach(scan)
+        if (node == null || typeof node !== 'object') return
+        if (node.type?.name === 'Codicon' && node.props?.name === 'pinned') count += 1
+        if (typeof node.type === 'function') scan(node.type(node.props))
+        scan(node.props?.children)
+      }
+      scan(root)
+      return count
+    }
+    assert.equal(countPinIcons(pane.render()), 2, 'Pinned tab keeps pin icons on pinned rows')
+
+    // Filtering out all pinned chats shows emptyPinnedFiltered (not emptyFiltered or emptyPinned).
+    store.setPrefs({ buckets: ['needs-input'] })
+    const filteredPins = walk(pane.render())
+    assert.ok(filteredPins.includes('emptyPinnedFiltered'))
+    assert.ok(!filteredPins.includes('emptyFiltered'))
+    assert.ok(!filteredPins.includes('emptyPinned'))
+
+    // Global Needs you badge stays 1 for an unpinned waiting chat; clicking it on Pinned
+    // when only an idle pinned chat exists toggles needsYouOnly and shows emptyPinnedFiltered.
+    queryState({
+      sessions: { data: { rows: [rows[0], rows[1]], agents: OWNERS, unavailable: [] } },
+      live: { data: live }
+    })
+    store.setPrefs({ buckets: null, needsYouOnly: false })
+    const beforeClick = findComponent(pane.render(), 'Badge')
+    assert.ok(beforeClick)
+    assert.equal(beforeClick.props.children.props.children, '1', 'Needs you badge remains global')
+    beforeClick.props.children.props.onClick()
+    const needsYouWalk = walk(pane.render())
+    assert.ok(needsYouWalk.includes('emptyPinnedFiltered'))
+    assert.ok(!needsYouWalk.includes('emptyFiltered'))
+
+    // On all four tabs (Sessions, Pinned, Projects, Agents), pinned rows render the accessible 11px pin wrapper
+    // right after the title and unpinned rows do not.
+    queryState({
+      sessions: { data: { rows, agents: OWNERS, unavailable: [] } },
+      live: { data: live },
+      projects: { data: { 'garden-app': 'Garden app' } }
+    })
+    store.setPrefs({ buckets: null, needsYouOnly: false })
+    for (const mode of ['sessions', 'pinned', 'projects', 'agents']) {
+      store.setPrefs({ mode })
+      const byTitle = {}
+      const scanRows = node => {
+        if (Array.isArray(node)) return node.forEach(scanRows)
+        if (node == null || typeof node !== 'object') return
+        if (node.type?.name === 'RowButton') {
+          const titleLine = node.props.children[1].props.children[0]
+          const children = (titleLine.props.children || []).filter(Boolean)
+          byTitle[node.props.title] = children
+          return
+        }
+        if (typeof node.type === 'function') scanRows(node.type(node.props))
+        scanRows(node.props?.children)
+      }
+      scanRows(pane.render())
+
+      for (const pinnedTitle of ['Pinned unread', 'Pinned idle']) {
+        const line = byTitle[pinnedTitle]
+        assert.equal(line.length, 2, `${mode} ${pinnedTitle}: title + pin icon`)
+        assert.equal(line[0].props.className, 'sss-row-title')
+        assert.equal(line[1].type, 'span')
+        assert.equal(line[1].props.className, 'sss-pin')
+        assert.equal(line[1].props.role, 'img')
+        assert.equal(line[1].props['aria-label'], 'pinned')
+        assert.equal(line[1].props.title, 'pinned')
+        const icon = line[1].props.children
+        assert.equal(icon.type?.name, 'Codicon')
+        assert.equal(icon.props.name, 'pinned')
+        assert.equal(icon.props.size, '0.6875rem')
+      }
+      if (mode !== 'pinned') {
+        assert.equal(byTitle['Unpinned waiting'].length, 1, `${mode}: unpinned row has no pin icon`)
+      }
+    }
+
     dispose()
   })
 })

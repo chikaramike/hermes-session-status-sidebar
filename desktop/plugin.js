@@ -1,5 +1,5 @@
 /**
- * Session Status Sidebar: a Hermes Desktop panel that lists chats sorted
+ * Chat Status Sidebar: a Hermes Desktop panel that lists chats sorted
  * by status (needs input, errored, unread, working) across agents and projects.
  *
  * A right-sidebar pane. Read-only: it lists and opens chats, and never answers
@@ -3133,7 +3133,7 @@ export async function openNextNeedsYou(store, t, client = queryClient) {
 
 export default {
   id: ID,
-  name: 'Session Status Sidebar',
+  name: 'Chat Status Sidebar',
   description: 'Chats from all agents and projects sorted by status (needs input, errored, unread, working).',
   defaultEnabled: false,
   register(ctx) {

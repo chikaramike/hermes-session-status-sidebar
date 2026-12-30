@@ -1,4 +1,4 @@
-# Session Status Sidebar
+# Chat Status Sidebar
 
 A Hermes Desktop plugin that lists your chats from all agents and projects in one panel, sorted by status: Needs input, Errored, Unread, Working, Draft, Idle, Status unavailable. It helps a chat that is waiting on you surface above working chats in other projects, within the limits described below.
 
@@ -60,7 +60,7 @@ The beta is a single file, `plugin.js`, attached to each [GitHub release](https:
    - Hermes Webapp: the folder is on the machine that serves the Webapp, under that machine's `HERMES_HOME`.
    - In Desktop, the folder button in Settings > Plugins opens the desktop plugins folder for you.
 4. Open the command palette (Cmd+K on macOS, Ctrl+K on Linux) and run "Reload desktop plugins".
-5. Turn on "Session Status Sidebar" in Settings > Plugins. A "Chat status" tab appears in the right sidebar.
+5. Turn on "Chat Status Sidebar" in Settings > Plugins. A "Chat status" tab appears in the right sidebar.
 
 ### Updating
 

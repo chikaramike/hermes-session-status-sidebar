@@ -1,5 +1,5 @@
 name: Beta feedback
-description: Report a problem or share feedback on the Session Status Sidebar beta.
+description: Report a problem or share feedback on the Chat Status Sidebar beta.
 title: "[beta] "
 body:
   - type: markdown

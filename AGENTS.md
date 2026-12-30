@@ -4,7 +4,7 @@ Instructions for AI coding agents working in this repository. Human contributors
 
 ## Purpose
 
-Session Status Sidebar is a Hermes Desktop plugin. It shows one panel listing chats from all agents and projects, sorted by status (Needs input, Errored, Unread, Working, Draft, Idle, Status unavailable). Clicking a row opens that chat in the center workspace while the panel stays open. It is a community stopgap for the feature request [NousResearch/hermes-agent#167238](https://github.com/NousResearch/hermes-agent/issues/167238).
+Chat Status Sidebar is a Hermes Desktop plugin. It shows one panel listing chats from all agents and projects, sorted by status (Needs input, Errored, Unread, Working, Draft, Idle, Status unavailable). Clicking a row opens that chat in the center workspace while the panel stays open. It is a community stopgap for the feature request [NousResearch/hermes-agent#167238](https://github.com/NousResearch/hermes-agent/issues/167238).
 
 Status: pre-release, not yet in the plugin catalog. `desktop/plugin.js` registers the pane, a palette command and a keybind action, and ships with `defaultEnabled: false`.
 

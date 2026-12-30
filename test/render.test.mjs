@@ -451,17 +451,25 @@ describe('panel render', () => {
     assert.ok(walk(pane.render()).includes('emptySearch'))
     assert.ok(!walk(pane.render()).includes('emptySearchFiltered'))
 
-    // Matches search ('deploy') when unfiltered, but hidden when Needs you only is also on -> emptySearchFiltered.
+    // Matches search ('deploy') when unfiltered, but hidden when Needs you only OR a status bucket filter is active -> emptySearchFiltered.
     field.props.onChange('deploy')
     store.setPrefs({ needsYouOnly: true })
     assert.ok(walk(pane.render()).includes('emptySearchFiltered'))
     assert.ok(!walk(pane.render()).includes('emptySearch'))
 
-    store.setPrefs({ mode: 'pinned', needsYouOnly: true })
+    store.setPrefs({ needsYouOnly: false, buckets: ['needs-input'] })
+    assert.ok(walk(pane.render()).includes('emptySearchFiltered'))
+    assert.ok(!walk(pane.render()).includes('emptySearch'))
+
+    store.setPrefs({ mode: 'pinned', needsYouOnly: false, buckets: ['needs-input'] })
     assert.ok(walk(pane.render()).includes('emptyPinnedSearchFiltered'))
     assert.ok(!walk(pane.render()).includes('emptyPinnedSearch'))
 
-    store.setPrefs({ needsYouOnly: false })
+    store.setPrefs({ mode: 'pinned', needsYouOnly: true, buckets: null })
+    assert.ok(walk(pane.render()).includes('emptyPinnedSearchFiltered'))
+    assert.ok(!walk(pane.render()).includes('emptyPinnedSearch'))
+
+    store.setPrefs({ needsYouOnly: false, buckets: null })
     field.props.onChange('nonexistent-xyz')
     assert.ok(walk(pane.render()).includes('emptyPinnedSearch'))
     assert.ok(!walk(pane.render()).includes('emptyPinnedSearchFiltered'))

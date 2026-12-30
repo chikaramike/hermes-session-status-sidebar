@@ -260,7 +260,8 @@ describe('searchTokens and filterBySearch', () => {
       row({ id: 'r1', title: 'Approve API release checklist', preview: 'Hidden preview text', profile: 'atlas', project_id: 'p_7f3a9c21', unread: true, last_active: 300 }),
       row({ id: 'r2', title: '', preview: 'カレー recipe backup', profile: 'wren', connection_id: 'harbor', model: null, last_active: 200 }),
       row({ id: 'r3', title: 'Bot Chat', hidden: true, profile: 'atlas', last_active: 100 }),
-      row({ id: 'r4', title: '', preview: '', source: 'telegram', profile: 'atlas', last_active: 50 })
+      row({ id: 'r4', title: '', preview: '', source: 'telegram', profile: 'atlas', last_active: 50 }),
+      row({ id: 'r5', title: 'ＡＰＩ ｶﾞｲﾄﾞ', profile: 'atlas', last_active: 40 })
     ]
     const sorted = sortRows(rows, live({ covered: new Set(['agent:local:atlas', 'agent:harbor:wren']) }))
     const liveModels = { 'harbor\nwren\nr2': 'google/gemini-4-neon' }
@@ -271,8 +272,9 @@ describe('searchTokens and filterBySearch', () => {
     // Matches visible project name, NOT opaque raw project_id.
     assert.deepEqual(entryIds(filterBySearch(sorted, 'release orbit', ctx)), ['r1'])
     assert.deepEqual(entryIds(filterBySearch(sorted, '7f3a9c21', ctx)), [])
-    // Matches NFKC full-width / half-width queries.
-    assert.deepEqual(entryIds(filterBySearch(sorted, 'ＡＰＩ', ctx)), ['r1'])
+    // Matches NFKC full-width / half-width on BOTH query and row text.
+    assert.deepEqual(entryIds(filterBySearch(sorted, 'ＡＰＩ', ctx)), ['r1', 'r5'])
+    assert.deepEqual(entryIds(filterBySearch(sorted, 'api ガイド', ctx)), ['r5'])
     assert.deepEqual(entryIds(filterBySearch(sorted, 'ｶﾚｰ', ctx)), ['r2'])
     // Matches liveModels-only model name and remote connection label.
     assert.deepEqual(entryIds(filterBySearch(sorted, 'harbor gemini', ctx)), ['r2'])

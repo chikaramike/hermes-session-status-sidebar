@@ -1673,13 +1673,13 @@ export function toggleBucket(buckets, bucket) {
   return chosen.size === STATUS_ORDER.length ? null : STATUS_ORDER.filter(item => chosen.has(item))
 }
 
-/** Split a search query into lowercase terms (empty array when blank). */
+/** Split a search query into NFKC-normalized lowercase terms (empty array when blank). */
 export function searchTokens(query) {
   if (typeof query !== 'string') {
     return []
   }
 
-  return query.trim().toLowerCase().split(/\s+/).filter(Boolean)
+  return query.normalize('NFKC').trim().toLowerCase().split(/\s+/).filter(Boolean)
 }
 
 function searchTextFor(entry, context) {
@@ -1691,17 +1691,20 @@ function searchTextFor(entry, context) {
   const owner = owners?.[agentKey(row.connection_id, row.profile)]
   const key = rowKey(row)
   const rawModel = liveModels?.[key] || row.model || owner?.model
-  const mainTitle = isMainChat(row) && typeof t === 'function' ? t('mainChat', owner?.label || row.profile) : null
+  // Search what the row displays: main chats show their localized main-chat label (not hidden "Bot Chat"),
+  // and untitled chats fall back to preview or the localized "Untitled chat" label.
+  const displayTitle = isMainChat(row)
+    ? typeof t === 'function'
+      ? t('mainChat', owner?.label || row.profile)
+      : owner?.label || row.profile
+    : row.title || row.preview || (typeof t === 'function' ? t('untitled') : '')
 
   return [
-    mainTitle,
-    row.title,
-    row.preview,
+    displayTitle,
     owner?.label,
     row.profile,
     owner?.connectionId && owner.connectionId !== 'local' ? owner.connectionLabel : null,
     projectNames?.[row.project_id],
-    row.project_id,
     formatModelName(rawModel),
     rawModel,
     isMessagingRow(row) ? row.source : null,
@@ -1709,6 +1712,7 @@ function searchTextFor(entry, context) {
   ]
     .filter(Boolean)
     .join('\n')
+    .normalize('NFKC')
     .toLowerCase()
 }
 
@@ -2150,8 +2154,10 @@ const EN = {
   emptyPinned: 'No pinned chats.',
   emptyPinnedFiltered: 'No pinned chats match these filters.',
   emptyPinnedSearch: 'No pinned chats match your search.',
+  emptyPinnedSearchFiltered: 'No pinned chats match your search and filters.',
   emptyFiltered: 'No chats match these filters.',
   emptySearch: 'No chats match your search.',
+  emptySearchFiltered: 'No chats match your search and filters.',
   search: {
     placeholder: 'Search chats...',
     label: 'Search chats'
@@ -2226,8 +2232,10 @@ const JA = {
   emptyPinned: 'ピン留めされたチャットはありません。',
   emptyPinnedFiltered: 'この条件に合うピン留めされたチャットはありません。',
   emptyPinnedSearch: '検索に一致するピン留めされたチャットはありません。',
+  emptyPinnedSearchFiltered: '検索とフィルターに一致するピン留めされたチャットはありません。',
   emptyFiltered: 'この条件に合うチャットはありません。',
   emptySearch: '検索に一致するチャットはありません。',
+  emptySearchFiltered: '検索とフィルターに一致するチャットはありません。',
   search: {
     placeholder: 'チャットを検索...',
     label: 'チャットを検索'
@@ -2280,6 +2288,8 @@ const CSS = `
 .sss-group+.sss-group{margin-top:4px}
 .sss-group-header{display:flex;align-items:center;gap:6px;width:100%;padding:4px;border-radius:4px;background:none;border:0;cursor:pointer;text-align:left;font-size:11px;color:var(--ui-text-tertiary)}
 .sss-group-header:hover{background:var(--chrome-action-hover)}
+.sss-group-header-static{cursor:default}
+.sss-group-header-static:hover{background:none}
 .sss-group-label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;color:var(--ui-text-secondary)}
 .sss-group-loudest,.sss-group-count{flex-shrink:0;white-space:nowrap}
 .sss-group-loudest[data-bucket=needs-input],.sss-group-loudest[data-bucket=errored]{color:var(--ui-text-primary);font-weight:600}
@@ -2699,6 +2709,12 @@ function Header({ prefs, store, search = '', needsYou, urgent = 0, unseenCount =
         'aria-label': t('search.label'),
         value: search,
         onChange: value => store.setSearch(value),
+        onKeyDown: event => {
+          // Do not clear the whole query when Escape cancels an active IME conversion.
+          if (event.key === 'Escape' && (event.nativeEvent?.isComposing || event.isComposing || event.keyCode === 229)) {
+            event.preventDefault()
+          }
+        },
         variant: 'underline',
         escapeClears: true,
         containerClassName: search ? 'sss-search sss-search-active' : 'sss-search'
@@ -2917,7 +2933,7 @@ function RowBody({ entry, owner, model, projectName, showAgent, showProject, cur
   })
 }
 
-function Group({ group, mode, owners, projectNames, liveModels, collapsed, store, unseen, currentKey, t }) {
+function Group({ group, mode, owners, projectNames, liveModels, collapsed, searching = false, store, unseen, currentKey, t }) {
   const flat = mode === 'sessions' || mode === 'pinned'
   const rows = group.entries.map(entry => {
     const key = rowKey(entry.row)
@@ -2945,24 +2961,27 @@ function Group({ group, mode, owners, projectNames, liveModels, collapsed, store
     return jsx('div', { className: 'sss-group', children: rows })
   }
 
-  const isCollapsed = Boolean(collapsed[group.key])
+  const isCollapsed = !searching && Boolean(collapsed[group.key])
   const loudest = STATUS_ORDER[group.rank]
+  const headerChildren = [
+    !searching && jsx(DisclosureCaret, { open: !isCollapsed }),
+    jsx('span', { className: 'sss-group-label', children: groupLabel(group, owners, projectNames, t) }),
+    jsx('span', { className: 'sss-group-loudest', 'data-bucket': loudest, children: `${t(`status.${loudest}`)} ${group.counts[loudest]}` }),
+    jsx('span', { className: 'sss-group-count', children: `/ ${group.entries.length}` })
+  ]
 
   return jsxs('section', {
     className: 'sss-group',
     children: [
-      jsxs('button', {
-        type: 'button',
-        className: 'sss-group-header',
-        'aria-expanded': !isCollapsed,
-        onClick: () => store.toggleCollapsed(group.key),
-        children: [
-          jsx(DisclosureCaret, { open: !isCollapsed }),
-          jsx('span', { className: 'sss-group-label', children: groupLabel(group, owners, projectNames, t) }),
-          jsx('span', { className: 'sss-group-loudest', 'data-bucket': loudest, children: `${t(`status.${loudest}`)} ${group.counts[loudest]}` }),
-          jsx('span', { className: 'sss-group-count', children: `/ ${group.entries.length}` })
-        ]
-      }),
+      searching
+        ? jsxs('div', { className: 'sss-group-header sss-group-header-static', children: headerChildren })
+        : jsxs('button', {
+            type: 'button',
+            className: 'sss-group-header',
+            'aria-expanded': !isCollapsed,
+            onClick: () => store.toggleCollapsed(group.key),
+            children: headerChildren
+          }),
       !isCollapsed && jsx('div', { children: rows })
     ]
   })
@@ -2986,6 +3005,7 @@ function Panel({ store }) {
   const owners = sessions.data?.agents ?? {}
   const projectNames = useProjectNames(owners).data ?? {}
   const searching = searchTokens(search).length > 0
+  const statusFiltered = prefs.needsYouOnly || Array.isArray(prefs.buckets)
   const view = buildView(sessions.data?.rows ?? [], buildLive(live.data, erroredRuntime, busyBySession, unseen), prefs, {
     query: search,
     owners,
@@ -2994,8 +3014,6 @@ function Panel({ store }) {
     t
   })
   const currentKey = focusKey(owners, focusOwner, focusedId)
-  // Temporarily expand collapsed groups while searching so matching chats are immediately visible.
-  const effectiveCollapsed = searching ? {} : collapsed
 
   let body
 
@@ -3014,10 +3032,14 @@ function Panel({ store }) {
     const emptyKey =
       prefs.mode === 'pinned'
         ? searching
-          ? 'emptyPinnedSearch'
+          ? statusFiltered
+            ? 'emptyPinnedSearchFiltered'
+            : 'emptyPinnedSearch'
           : 'emptyPinnedFiltered'
         : searching
-          ? 'emptySearch'
+          ? statusFiltered
+            ? 'emptySearchFiltered'
+            : 'emptySearch'
           : 'emptyFiltered'
 
     body = jsx('div', { className: 'sss-note', children: t(emptyKey) })
@@ -3025,7 +3047,7 @@ function Panel({ store }) {
     body = view.groups.map(group =>
       jsx(
         Group,
-        { group, mode: prefs.mode, owners, projectNames, liveModels: live.data?.models, collapsed: effectiveCollapsed, store, unseen, currentKey, t },
+        { group, mode: prefs.mode, owners, projectNames, liveModels: live.data?.models, collapsed, searching, store, unseen, currentKey, t },
         group.key
       )
     )

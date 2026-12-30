@@ -35,7 +35,7 @@ function setup(initialStorage = {}) {
   const store = plugin.register(ctx)
   const pane = calls.register.find(c => c.area === 'panes')
 
-  return { store, pane, dispose: () => calls.dispose.forEach(fn => fn()) }
+  return { store, pane, storage, dispose: () => calls.dispose.forEach(fn => fn()) }
 }
 
 /** Find the first rendered element matching a stub component name. */
@@ -347,11 +347,11 @@ describe('panel render', () => {
     dispose()
   })
 
-  test('instant search narrows rows as you type, expands collapsed groups, and uses dedicated empty states', () => {
+  test('instant search narrows rows as you type, keeps group headers non-toggling, guards IME Escape, and distinguishes combined empty states', () => {
     const { pane, store, storage, dispose } = setup()
     const rows = [
-      { id: 's1', title: 'Deploy staging', pinned: true, message_count: 3, profile: 'atlas', connection_id: 'local', source: 'desktop', model: 'anthropic/claude-sonnet-4-6', project_id: 'orbit-api', last_active: 300 },
-      { id: 's2', title: 'Weekly metrics', pinned: false, message_count: 3, profile: 'wren', connection_id: 'harbor', source: 'desktop', model: 'google/gemini-4-neon', project_id: 'analytics', last_active: 200 }
+      { id: 's1', title: 'Deploy staging', pinned: true, message_count: 3, profile: 'atlas', connection_id: 'local', source: 'desktop', model: 'anthropic/claude-sonnet-4-6', project_id: 'p_7f3a9c21', last_active: 300 },
+      { id: 's2', title: 'Weekly metrics', pinned: false, message_count: 3, profile: 'wren', connection_id: 'harbor', source: 'desktop', model: 'google/gemini-4-neon', project_id: 'p_99aa11bb', last_active: 200 }
     ]
     const live = {
       byRuntime: {},
@@ -364,7 +364,7 @@ describe('panel render', () => {
     queryState({
       sessions: { data: { rows, agents: OWNERS, unavailable: [] } },
       live: { data: live },
-      projects: { data: { 'orbit-api': 'Orbit API', analytics: 'Analytics' } }
+      projects: { data: { p_7f3a9c21: 'Orbit API', p_99aa11bb: 'Analytics' } }
     })
 
     const rowTitles = root => {
@@ -383,6 +383,22 @@ describe('panel render', () => {
       return titles
     }
 
+    const groupHeaders = root => {
+      const headers = []
+      const scan = node => {
+        if (Array.isArray(node)) return node.forEach(scan)
+        if (node == null || typeof node !== 'object') return
+        if (typeof node.props?.className === 'string' && node.props.className.includes('sss-group-header')) {
+          headers.push(node)
+          return
+        }
+        if (typeof node.type === 'function') scan(node.type(node.props))
+        scan(node.props?.children)
+      }
+      scan(root)
+      return headers
+    }
+
     const field = findComponent(pane.render(), 'SearchField')
     assert.ok(field)
     assert.equal(field.props.variant, 'underline')
@@ -391,34 +407,65 @@ describe('panel render', () => {
     assert.equal(field.props['aria-label'], 'search.label')
     assert.equal(field.props.containerClassName, 'sss-search')
 
-    // Typing narrows immediately without touching persisted storage, while Needs you badge stays global.
-    const storageBefore = JSON.stringify(storage)
+    // IME Escape guard prevents SearchField from clearing during composition, but lets normal Escape pass through.
+    let prevented = false
+    field.props.onKeyDown({ key: 'Escape', nativeEvent: { isComposing: true }, preventDefault: () => (prevented = true) })
+    assert.equal(prevented, true, 'Escape during IME composition calls preventDefault')
+    prevented = false
+    field.props.onKeyDown({ key: 'Escape', keyCode: 229, preventDefault: () => (prevented = true) })
+    assert.equal(prevented, true, 'Escape with IME keyCode 229 calls preventDefault')
+    prevented = false
+    field.props.onKeyDown({ key: 'Escape', nativeEvent: { isComposing: false }, preventDefault: () => (prevented = true) })
+    assert.equal(prevented, false, 'plain Escape is not prevented so SearchField clears')
+
+    // Typing narrows immediately without writing to persisted storage (real Map snapshot), while Needs you badge stays global + warn tone.
+    const storageBefore = JSON.stringify([...storage])
     field.props.onChange('deploy')
     const afterType = pane.render()
     assert.deepEqual(rowTitles(afterType), ['Deploy staging'])
     assert.equal(findComponent(afterType, 'SearchField').props.containerClassName, 'sss-search sss-search-active')
-    assert.equal(findComponent(afterType, 'Badge').props.children.props.children, '1', 'Needs you badge stays global while searching')
-    assert.equal(JSON.stringify(storage), storageBefore, 'search query is ephemeral and not persisted')
+    const badge = findComponent(afterType, 'Badge')
+    assert.equal(badge.props.variant, 'warn', 'urgent amber tone stays global while searching')
+    assert.equal(badge.props.children.props.children, '1', 'Needs you badge stays global while searching')
+    assert.equal(JSON.stringify([...storage]), storageBefore, 'search query is ephemeral and not persisted')
 
-    // Collapsed groups temporarily expand while searching, then collapse again once cleared.
+    // Group headers during search are static (no button, no onClick, no caret) so clicking never mutates collapsed.v1.
     store.setPrefs({ mode: 'agents' })
     store.toggleCollapsed('agent:local:atlas')
-    assert.deepEqual(rowTitles(pane.render()), ['Deploy staging'], 'collapsed group expands for search matches')
+    const storageCollapsed = JSON.stringify([...storage])
+    const searchingAgents = pane.render()
+    assert.deepEqual(rowTitles(searchingAgents), ['Deploy staging'], 'collapsed group expands for search matches')
+    const headers = groupHeaders(searchingAgents)
+    assert.equal(headers.length, 1)
+    assert.equal(headers[0].type, 'div', 'group header is non-interactive div during search')
+    assert.equal(headers[0].props.onClick, undefined, 'group header has no onClick during search')
+    assert.ok(!walk(searchingAgents).includes('<DisclosureCaret>'), 'caret hidden during search')
+    assert.equal(JSON.stringify([...storage]), storageCollapsed)
+
     field.props.onChange('')
     assert.deepEqual(rowTitles(pane.render()), ['Weekly metrics'], 'clearing search restores saved collapsed state')
 
-    // Dedicated search empty states for Sessions vs Pinned.
-    store.setPrefs({ mode: 'sessions' })
+    // Dedicated empty states: search-only vs search+filter for Sessions and Pinned.
+    store.setPrefs({ mode: 'sessions', needsYouOnly: false, buckets: null })
     field.props.onChange('nonexistent-xyz')
-    const noMatch = walk(pane.render())
-    assert.ok(noMatch.includes('emptySearch'))
-    assert.ok(!noMatch.includes('emptyFiltered'))
+    assert.ok(walk(pane.render()).includes('emptySearch'))
+    assert.ok(!walk(pane.render()).includes('emptySearchFiltered'))
 
-    store.setPrefs({ mode: 'pinned' })
-    const noPinnedMatch = walk(pane.render())
-    assert.ok(noPinnedMatch.includes('emptyPinnedSearch'))
-    assert.ok(!noPinnedMatch.includes('emptyPinnedFiltered'))
-    assert.ok(!noPinnedMatch.includes('emptyPinned'))
+    // Matches search ('deploy') when unfiltered, but hidden when Needs you only is also on -> emptySearchFiltered.
+    field.props.onChange('deploy')
+    store.setPrefs({ needsYouOnly: true })
+    assert.ok(walk(pane.render()).includes('emptySearchFiltered'))
+    assert.ok(!walk(pane.render()).includes('emptySearch'))
+
+    store.setPrefs({ mode: 'pinned', needsYouOnly: true })
+    assert.ok(walk(pane.render()).includes('emptyPinnedSearchFiltered'))
+    assert.ok(!walk(pane.render()).includes('emptyPinnedSearch'))
+
+    store.setPrefs({ needsYouOnly: false })
+    field.props.onChange('nonexistent-xyz')
+    assert.ok(walk(pane.render()).includes('emptyPinnedSearch'))
+    assert.ok(!walk(pane.render()).includes('emptyPinnedSearchFiltered'))
+    assert.ok(!walk(pane.render()).includes('emptyPinned'))
 
     dispose()
   })

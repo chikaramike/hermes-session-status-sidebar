@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs'
 
 import {
   compareEntries,
+  filterBySearch,
   filterRows,
   groupRows,
   isMainChat,
@@ -13,6 +14,7 @@ import {
   NEEDS_YOU,
   RANK,
   scopedKey,
+  searchTokens,
   STATUS_ORDER,
   sortRows,
   statusBucket
@@ -230,6 +232,43 @@ describe('groupRows', () => {
     assert.equal(groups[0].kind, 'pinned')
     assert.deepEqual(ids(groups[0].entries), ['needs-pinned', 'unread-pinned', 'idle-pinned', 'tg-pinned'])
     assert.deepEqual(groupRows(sortRows([row({ id: 'plain' })], live()), 'pinned'), [])
+  })
+})
+
+describe('searchTokens and filterBySearch', () => {
+  test('tokenizes queries case-insensitively and ignores blanks', () => {
+    assert.deepEqual(searchTokens(''), [])
+    assert.deepEqual(searchTokens('   \t '), [])
+    assert.deepEqual(searchTokens(null), [])
+    assert.deepEqual(searchTokens('  Atlas   Sonnet 4.6 '), ['atlas', 'sonnet', '4.6'])
+  })
+
+  test('matches multi-word queries across title, preview, agent, connection, project, model, source and status', () => {
+    const owners = {
+      'agent:local:atlas': { label: 'Atlas', connectionId: 'local', connectionLabel: 'This device', model: 'anthropic/claude-sonnet-4-6' },
+      'agent:harbor:wren': { label: 'Wren', connectionId: 'harbor', connectionLabel: 'Harbor server', model: 'openai/gpt-5.4' }
+    }
+    const projectNames = { 'orbit-docs': 'Orbit Docs' }
+    const t = (key, arg) => (key === 'mainChat' ? `${arg} (main chat)` : key === 'status.unread' ? 'Unread' : key)
+    const rows = [
+      row({ id: 'r1', title: 'Approve release checklist', profile: 'atlas', project_id: 'orbit-docs', unread: true, last_active: 300 }),
+      row({ id: 'r2', title: '', preview: 'Investigate flaky nightly backup', profile: 'wren', connection_id: 'harbor', model: 'google/gemini-4-neon', last_active: 200 }),
+      row({ id: 'r3', title: 'Bot Chat', hidden: true, profile: 'atlas', last_active: 100 }),
+      row({ id: 'r4', title: 'Team ping', source: 'telegram', profile: 'atlas', last_active: 50 })
+    ]
+    const sorted = sortRows(rows, live({ covered: new Set(['agent:local:atlas', 'agent:harbor:wren']) }))
+    const ctx = { owners, projectNames, liveModels: {}, t }
+    const entryIds = entries => entries.map(entry => entry.row.id)
+
+    assert.deepEqual(entryIds(filterBySearch(sorted, '', ctx)), entryIds(sorted))
+    assert.deepEqual(entryIds(filterBySearch(sorted, 'release orbit', ctx)), ['r1'])
+    assert.deepEqual(entryIds(filterBySearch(sorted, 'unread checklist', ctx)), ['r1'])
+    assert.deepEqual(entryIds(filterBySearch(sorted, 'harbor gemini', ctx)), ['r2'])
+    assert.deepEqual(entryIds(filterBySearch(sorted, 'nightly backup', ctx)), ['r2'])
+    assert.deepEqual(entryIds(filterBySearch(sorted, 'main chat', ctx)), ['r3'])
+    assert.deepEqual(entryIds(filterBySearch(sorted, 'telegram', ctx)), ['r4'])
+    assert.deepEqual(entryIds(filterBySearch(sorted, 'sonnet', ctx)), ['r1', 'r3', 'r4'])
+    assert.deepEqual(entryIds(filterBySearch(sorted, 'release harbor', ctx)), [])
   })
 })
 

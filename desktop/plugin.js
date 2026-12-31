@@ -1,5 +1,5 @@
 /**
- * Session Status Sidebar: a Hermes Desktop panel that lists chats sorted
+ * Chat Status Sidebar: a Hermes Desktop panel that lists chats sorted
  * by status (needs input, errored, unread, working) across agents and projects.
  *
  * A right-sidebar pane. Read-only: it lists and opens chats, and never answers
@@ -39,6 +39,7 @@ import {
   PROFILE_SWATCHES,
   queryClient,
   RowButton,
+  SearchField,
   SegmentedControl,
   SidebarRowLead,
   Switch,
@@ -83,8 +84,11 @@ export function statusBucket(row, live) {
     return 'errored'
   }
 
-  // The row's own stored unread flag is a stored fact.
-  if (row.unread) {
+  // The row's own stored unread flag is a stored fact, but a live running turn
+  // still shows Working until busy clears (a multi-step turn can advance
+  // last_active past last_read_at while still streaming). When live status is
+  // ambiguous, keep the stored unread fact instead of hiding it as unknown.
+  if (row.unread && (!has(state.busy, key) || has(state.ambiguous, key))) {
     return 'unread'
   }
 
@@ -1672,10 +1676,70 @@ export function toggleBucket(buckets, bucket) {
   return chosen.size === STATUS_ORDER.length ? null : STATUS_ORDER.filter(item => chosen.has(item))
 }
 
-/** Everything the panel shows, from stored rows, live sets and preferences. */
-export function buildView(rows, live, prefs) {
+/** Split a search query into NFKC-normalized lowercase terms (empty array when blank). */
+export function searchTokens(query) {
+  if (typeof query !== 'string') {
+    return []
+  }
+
+  return query.normalize('NFKC').trim().toLowerCase().split(/\s+/).filter(Boolean)
+}
+
+function searchTextFor(entry, context) {
+  const { row, bucket } = entry
+  const owners = context?.owners
+  const projectNames = context?.projectNames
+  const liveModels = context?.liveModels
+  const t = context?.t
+  const owner = owners?.[agentKey(row.connection_id, row.profile)]
+  const key = rowKey(row)
+  const rawModel = liveModels?.[key] || row.model || owner?.model
+  // Search what the row displays: main chats show their localized main-chat label (not hidden "Bot Chat"),
+  // and untitled chats fall back to preview or the localized "Untitled chat" label.
+  const displayTitle = isMainChat(row)
+    ? typeof t === 'function'
+      ? t('mainChat', owner?.label || row.profile)
+      : owner?.label || row.profile
+    : row.title || row.preview || (typeof t === 'function' ? t('untitled') : '')
+
+  return [
+    displayTitle,
+    owner?.label,
+    row.profile,
+    owner?.connectionId && owner.connectionId !== 'local' ? owner.connectionLabel : null,
+    projectNames?.[row.project_id],
+    formatModelName(rawModel),
+    rawModel,
+    isMessagingRow(row) ? row.source : null,
+    typeof t === 'function' ? t(`status.${bucket}`) : bucket
+  ]
+    .filter(Boolean)
+    .join('\n')
+    .normalize('NFKC')
+    .toLowerCase()
+}
+
+/** Narrow sorted entries to those matching every whitespace-separated term. */
+export function filterBySearch(entries, queryOrTokens, context) {
+  const tokens = Array.isArray(queryOrTokens) ? queryOrTokens : searchTokens(queryOrTokens)
+
+  if (tokens.length === 0) {
+    return entries
+  }
+
+  return entries.filter(entry => {
+    const haystack = searchTextFor(entry, context)
+
+    return tokens.every(token => haystack.includes(token))
+  })
+}
+
+/** Everything the panel shows, from stored rows, live sets, preferences and optional search context. */
+export function buildView(rows, live, prefs, searchContext = null) {
   const sorted = sortRows(listableRows(rows), live)
   const filtered = filterRows(sorted, prefs.buckets, prefs.needsYouOnly)
+  const tokens = searchTokens(searchContext?.query)
+  const searched = tokens.length > 0 ? filterBySearch(filtered, tokens, searchContext) : filtered
 
   return {
     total: sorted.length,
@@ -1684,7 +1748,7 @@ export function buildView(rows, live, prefs) {
     // Needs input or Errored: the only counts that earn the amber "act now" tone.
     urgent: sorted.filter(entry => entry.bucket === 'needs-input' || entry.bucket === 'errored').length,
     sorted,
-    groups: groupRows(filtered, prefs.mode)
+    groups: groupRows(searched, prefs.mode)
   }
 }
 
@@ -1749,6 +1813,7 @@ function createStore(ctx) {
   const savedCollapsed = ctx.storage.get(COLLAPSED_KEY, {})
   const prefs = atom(normalizePrefs(ctx.storage.get(PREFS_KEY, null)))
   const collapsed = atom(savedCollapsed && typeof savedCollapsed === 'object' && !Array.isArray(savedCollapsed) ? savedCollapsed : {})
+  const search = atom('')
   const errored = atom(new Set())
   const savedUnseen = ctx.storage.get(UNSEEN_KEY, [])
   const unseen = atom(new Set(Array.isArray(savedUnseen) ? savedUnseen.filter(key => typeof key === 'string' && key.split('\n').length === 3) : []))
@@ -1789,8 +1854,12 @@ function createStore(ctx) {
   return {
     prefs,
     collapsed,
+    search,
     errored,
     unseen,
+    setSearch(next) {
+      search.set(typeof next === 'string' ? next : '')
+    },
     /** Capture a monotonic sequence before starting a persisted list read. */
     beginFetch() {
       return ++clock
@@ -2087,7 +2156,15 @@ const EN = {
   empty: 'No chats yet.',
   emptyPinned: 'No pinned chats.',
   emptyPinnedFiltered: 'No pinned chats match these filters.',
+  emptyPinnedSearch: 'No pinned chats match your search.',
+  emptyPinnedSearchFiltered: 'No pinned chats match your search and filters.',
   emptyFiltered: 'No chats match these filters.',
+  emptySearch: 'No chats match your search.',
+  emptySearchFiltered: 'No chats match your search and filters.',
+  search: {
+    placeholder: 'Search chats...',
+    label: 'Search chats'
+  },
   pinned: 'Pinned',
   untitled: 'Untitled chat',
   mainChat: label => `${label} (main chat)`,
@@ -2157,7 +2234,15 @@ const JA = {
   empty: 'チャットはまだありません。',
   emptyPinned: 'ピン留めされたチャットはありません。',
   emptyPinnedFiltered: 'この条件に合うピン留めされたチャットはありません。',
+  emptyPinnedSearch: '検索に一致するピン留めされたチャットはありません。',
+  emptyPinnedSearchFiltered: '検索とフィルターに一致するピン留めされたチャットはありません。',
   emptyFiltered: 'この条件に合うチャットはありません。',
+  emptySearch: '検索に一致するチャットはありません。',
+  emptySearchFiltered: '検索とフィルターに一致するチャットはありません。',
+  search: {
+    placeholder: 'チャットを検索...',
+    label: 'チャットを検索'
+  },
   pinned: 'ピン留め',
   untitled: '無題のチャット',
   mainChat: label => `${label} (メインチャット)`,
@@ -2187,6 +2272,9 @@ const CSS = `
 .sss-tabs button{min-width:0;padding-inline:2px}
 .sss-tab-label{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sss-header-row{display:flex;align-items:center;gap:6px;min-width:0}
+.sss-search{width:100%}
+.sss-header .sss-search{opacity:0.75}
+.sss-header .sss-search:hover,.sss-header .sss-search:focus-within,.sss-header .sss-search-active{opacity:1}
 .sss-switch{display:flex;align-items:center;gap:6px;margin-left:auto;cursor:pointer;color:var(--ui-text-secondary);font-size:11px;white-space:nowrap}
 .sss-filter-item{display:flex;align-items:center;gap:6px}
 .sss-risk-text{display:flex;flex-direction:column;gap:2px;min-width:0}
@@ -2203,6 +2291,8 @@ const CSS = `
 .sss-group+.sss-group{margin-top:4px}
 .sss-group-header{display:flex;align-items:center;gap:6px;width:100%;padding:4px;border-radius:4px;background:none;border:0;cursor:pointer;text-align:left;font-size:11px;color:var(--ui-text-tertiary)}
 .sss-group-header:hover{background:var(--chrome-action-hover)}
+.sss-group-header-static{cursor:default}
+.sss-group-header-static:hover{background:none}
 .sss-group-label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;color:var(--ui-text-secondary)}
 .sss-group-loudest,.sss-group-count{flex-shrink:0;white-space:nowrap}
 .sss-group-loudest[data-bucket=needs-input],.sss-group-loudest[data-bucket=errored]{color:var(--ui-text-primary);font-weight:600}
@@ -2568,7 +2658,7 @@ function StatusFilter({ prefs, store, unseenCount = 0, t }) {
   })
 }
 
-function Header({ prefs, store, needsYou, urgent = 0, unseenCount = 0, t }) {
+function Header({ prefs, store, search = '', needsYou, urgent = 0, unseenCount = 0, t }) {
   return jsxs('div', {
     className: 'sss-header',
     // No inner title: the tab already names the panel.
@@ -2616,6 +2706,21 @@ function Header({ prefs, store, needsYou, urgent = 0, unseenCount = 0, t }) {
             ]
           })
         ]
+      }),
+      jsx(SearchField, {
+        placeholder: t('search.placeholder'),
+        'aria-label': t('search.label'),
+        value: search,
+        onChange: value => store.setSearch(value),
+        onKeyDown: event => {
+          // Do not clear the whole query when Escape cancels an active IME conversion.
+          if (event.key === 'Escape' && (event.nativeEvent?.isComposing || event.isComposing || event.keyCode === 229)) {
+            event.preventDefault()
+          }
+        },
+        variant: 'underline',
+        escapeClears: true,
+        containerClassName: search ? 'sss-search sss-search-active' : 'sss-search'
       })
     ]
   })
@@ -2831,7 +2936,7 @@ function RowBody({ entry, owner, model, projectName, showAgent, showProject, cur
   })
 }
 
-function Group({ group, mode, owners, projectNames, liveModels, collapsed, store, unseen, currentKey, t }) {
+function Group({ group, mode, owners, projectNames, liveModels, collapsed, searching = false, store, unseen, currentKey, t }) {
   const flat = mode === 'sessions' || mode === 'pinned'
   const rows = group.entries.map(entry => {
     const key = rowKey(entry.row)
@@ -2859,24 +2964,27 @@ function Group({ group, mode, owners, projectNames, liveModels, collapsed, store
     return jsx('div', { className: 'sss-group', children: rows })
   }
 
-  const isCollapsed = Boolean(collapsed[group.key])
+  const isCollapsed = !searching && Boolean(collapsed[group.key])
   const loudest = STATUS_ORDER[group.rank]
+  const headerChildren = [
+    !searching && jsx(DisclosureCaret, { open: !isCollapsed }),
+    jsx('span', { className: 'sss-group-label', children: groupLabel(group, owners, projectNames, t) }),
+    jsx('span', { className: 'sss-group-loudest', 'data-bucket': loudest, children: `${t(`status.${loudest}`)} ${group.counts[loudest]}` }),
+    jsx('span', { className: 'sss-group-count', children: `/ ${group.entries.length}` })
+  ]
 
   return jsxs('section', {
     className: 'sss-group',
     children: [
-      jsxs('button', {
-        type: 'button',
-        className: 'sss-group-header',
-        'aria-expanded': !isCollapsed,
-        onClick: () => store.toggleCollapsed(group.key),
-        children: [
-          jsx(DisclosureCaret, { open: !isCollapsed }),
-          jsx('span', { className: 'sss-group-label', children: groupLabel(group, owners, projectNames, t) }),
-          jsx('span', { className: 'sss-group-loudest', 'data-bucket': loudest, children: `${t(`status.${loudest}`)} ${group.counts[loudest]}` }),
-          jsx('span', { className: 'sss-group-count', children: `/ ${group.entries.length}` })
-        ]
-      }),
+      searching
+        ? jsxs('div', { className: 'sss-group-header sss-group-header-static', children: headerChildren })
+        : jsxs('button', {
+            type: 'button',
+            className: 'sss-group-header',
+            'aria-expanded': !isCollapsed,
+            onClick: () => store.toggleCollapsed(group.key),
+            children: headerChildren
+          }),
       !isCollapsed && jsx('div', { children: rows })
     ]
   })
@@ -2886,6 +2994,7 @@ function Panel({ store }) {
   const t = usePluginI18n(ID)
   const prefs = useValue(store.prefs)
   const collapsed = useValue(store.collapsed)
+  const search = useValue(store.search)
   const erroredRuntime = useValue(store.errored)
   const unseen = useValue(store.unseen)
   const busyBySession = useValue(host.state.busyBySession)
@@ -2898,7 +3007,15 @@ function Panel({ store }) {
   useEffect(() => releaseRemoteSockets, [])
   const owners = sessions.data?.agents ?? {}
   const projectNames = useProjectNames(owners).data ?? {}
-  const view = buildView(sessions.data?.rows ?? [], buildLive(live.data, erroredRuntime, busyBySession, unseen), prefs)
+  const searching = searchTokens(search).length > 0
+  const statusFiltered = prefs.needsYouOnly || Array.isArray(prefs.buckets)
+  const view = buildView(sessions.data?.rows ?? [], buildLive(live.data, erroredRuntime, busyBySession, unseen), prefs, {
+    query: search,
+    owners,
+    projectNames,
+    liveModels: live.data?.models,
+    t
+  })
   const currentKey = focusKey(owners, focusOwner, focusedId)
 
   let body
@@ -2915,10 +3032,27 @@ function Panel({ store }) {
   } else if (prefs.mode === 'pinned' && view.pinnedTotal === 0) {
     body = jsx('div', { className: 'sss-note', children: t('emptyPinned') })
   } else if (view.groups.length === 0) {
-    body = jsx('div', { className: 'sss-note', children: t(prefs.mode === 'pinned' ? 'emptyPinnedFiltered' : 'emptyFiltered') })
+    const emptyKey =
+      prefs.mode === 'pinned'
+        ? searching
+          ? statusFiltered
+            ? 'emptyPinnedSearchFiltered'
+            : 'emptyPinnedSearch'
+          : 'emptyPinnedFiltered'
+        : searching
+          ? statusFiltered
+            ? 'emptySearchFiltered'
+            : 'emptySearch'
+          : 'emptyFiltered'
+
+    body = jsx('div', { className: 'sss-note', children: t(emptyKey) })
   } else {
     body = view.groups.map(group =>
-      jsx(Group, { group, mode: prefs.mode, owners, projectNames, liveModels: live.data?.models, collapsed, store, unseen, currentKey, t }, group.key)
+      jsx(
+        Group,
+        { group, mode: prefs.mode, owners, projectNames, liveModels: live.data?.models, collapsed, searching, store, unseen, currentKey, t },
+        group.key
+      )
     )
   }
 
@@ -2932,7 +3066,7 @@ function Panel({ store }) {
   return jsxs('div', {
     className: 'sss-panel',
     children: [
-      jsx(Header, { prefs, store, needsYou: view.needsYou, urgent: view.urgent, unseenCount: unseen.size, t }),
+      jsx(Header, { prefs, store, search, needsYou: view.needsYou, urgent: view.urgent, unseenCount: unseen.size, t }),
       jsx('div', { className: 'sss-body', children: body }),
       notes.length > 0 && jsx('div', { className: 'sss-footer', children: notes.map(note => jsx('div', { children: note }, note)) })
     ]
@@ -3002,7 +3136,7 @@ export async function openNextNeedsYou(store, t, client = queryClient) {
 
 export default {
   id: ID,
-  name: 'Session Status Sidebar',
+  name: 'Chat Status Sidebar',
   description: 'Chats from all agents and projects sorted by status (needs input, errored, unread, working).',
   defaultEnabled: false,
   register(ctx) {

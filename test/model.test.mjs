@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs'
 
 import {
   compareEntries,
+  filterBySearch,
   filterRows,
   groupRows,
   isMainChat,
@@ -13,6 +14,7 @@ import {
   NEEDS_YOU,
   RANK,
   scopedKey,
+  searchTokens,
   STATUS_ORDER,
   sortRows,
   statusBucket
@@ -68,8 +70,8 @@ describe('statusBucket and RANK', () => {
     assert.equal(statusBucket(r, live({ errored: new Set(['s1']), busy: new Set(['s1']) })), 'errored')
   })
 
-  test('unread beats working', () => {
-    assert.equal(statusBucket(row({ unread: true }), live({ busy: new Set(['s1']) })), 'unread')
+  test('working beats stored unread on the same row, while unread rows stay unread when not busy', () => {
+    assert.equal(statusBucket(row({ unread: true }), live({ busy: new Set(['s1']) })), 'working')
     assert.equal(statusBucket(row({ unread: true, is_active: true }), live()), 'unread')
   })
 
@@ -230,6 +232,61 @@ describe('groupRows', () => {
     assert.equal(groups[0].kind, 'pinned')
     assert.deepEqual(ids(groups[0].entries), ['needs-pinned', 'unread-pinned', 'idle-pinned', 'tg-pinned'])
     assert.deepEqual(groupRows(sortRows([row({ id: 'plain' })], live()), 'pinned'), [])
+  })
+})
+
+describe('searchTokens and filterBySearch', () => {
+  test('tokenizes queries with NFKC normalization and ignores blanks', () => {
+    assert.deepEqual(searchTokens(''), [])
+    assert.deepEqual(searchTokens('   \t '), [])
+    assert.deepEqual(searchTokens(null), [])
+    assert.deepEqual(searchTokens('  Atlas   Sonnet 4.6 '), ['atlas', 'sonnet', '4.6'])
+    assert.deepEqual(searchTokens('ＡＰＩ　ｶﾚｰ'), ['api', 'カレー'])
+  })
+
+  test('matches multi-word NFKC queries against visible row fields only (no raw project_id or hidden Bot Chat)', () => {
+    const owners = {
+      'agent:local:atlas': { label: 'Atlas', connectionId: 'local', connectionLabel: 'This device', model: 'anthropic/claude-sonnet-4-6' },
+      'agent:harbor:wren': { label: 'Wren', connectionId: 'harbor', connectionLabel: 'Harbor server', model: 'openai/gpt-5.4' }
+    }
+    const projectNames = { p_7f3a9c21: 'Orbit Docs' }
+    const t = (key, arg) => {
+      if (key === 'mainChat') return `${arg} (main chat)`
+      if (key === 'untitled') return 'Untitled chat'
+      if (key === 'status.unread') return 'Unread'
+      return key
+    }
+    const rows = [
+      row({ id: 'r1', title: 'Approve API release checklist', preview: 'Hidden preview text', profile: 'atlas', project_id: 'p_7f3a9c21', unread: true, last_active: 300 }),
+      row({ id: 'r2', title: '', preview: 'カレー recipe backup', profile: 'wren', connection_id: 'harbor', model: null, last_active: 200 }),
+      row({ id: 'r3', title: 'Bot Chat', hidden: true, profile: 'atlas', last_active: 100 }),
+      row({ id: 'r4', title: '', preview: '', source: 'telegram', profile: 'atlas', last_active: 50 }),
+      row({ id: 'r5', title: 'ＡＰＩ ｶﾞｲﾄﾞ', profile: 'atlas', last_active: 40 })
+    ]
+    const sorted = sortRows(rows, live({ covered: new Set(['agent:local:atlas', 'agent:harbor:wren']) }))
+    const liveModels = { 'harbor\nwren\nr2': 'google/gemini-4-neon' }
+    const ctx = { owners, projectNames, liveModels, t }
+    const entryIds = entries => entries.map(entry => entry.row.id)
+
+    assert.deepEqual(entryIds(filterBySearch(sorted, '', ctx)), entryIds(sorted))
+    // Matches visible project name, NOT opaque raw project_id.
+    assert.deepEqual(entryIds(filterBySearch(sorted, 'release orbit', ctx)), ['r1'])
+    assert.deepEqual(entryIds(filterBySearch(sorted, '7f3a9c21', ctx)), [])
+    // Matches NFKC full-width / half-width on BOTH query and row text.
+    assert.deepEqual(entryIds(filterBySearch(sorted, 'ＡＰＩ', ctx)), ['r1', 'r5'])
+    assert.deepEqual(entryIds(filterBySearch(sorted, 'api ガイド', ctx)), ['r5'])
+    assert.deepEqual(entryIds(filterBySearch(sorted, 'ｶﾚｰ', ctx)), ['r2'])
+    // Matches liveModels-only model name and remote connection label.
+    assert.deepEqual(entryIds(filterBySearch(sorted, 'harbor gemini', ctx)), ['r2'])
+    // Matches localized status, main chat label (NOT hidden "Bot Chat"), untitled fallback, and messaging source.
+    assert.deepEqual(entryIds(filterBySearch(sorted, 'unread checklist', ctx)), ['r1'])
+    assert.deepEqual(entryIds(filterBySearch(sorted, 'main chat', ctx)), ['r3'])
+    assert.deepEqual(entryIds(filterBySearch(sorted, 'bot chat', ctx)), [])
+    assert.deepEqual(entryIds(filterBySearch(sorted, 'untitled', ctx)), ['r4'])
+    assert.deepEqual(entryIds(filterBySearch(sorted, 'telegram', ctx)), ['r4'])
+    // Does not match hidden preview on a titled chat.
+    assert.deepEqual(entryIds(filterBySearch(sorted, 'hidden preview', ctx)), [])
+    assert.deepEqual(entryIds(filterBySearch(sorted, 'release harbor', ctx)), [])
   })
 })
 

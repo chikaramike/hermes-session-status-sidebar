@@ -1,4 +1,4 @@
-# Session Status Sidebar
+# Chat Status Sidebar
 
 A Hermes Desktop plugin that lists your chats from all agents and projects in one panel, sorted by status: Needs input, Errored, Unread, Working, Draft, Idle, Status unavailable. It helps a chat that is waiting on you surface above working chats in other projects, within the limits described below.
 
@@ -23,6 +23,7 @@ Beta. Once its [plugin catalog](https://hermes-agent.nousresearch.com/docs/user-
 - A right-sidebar pane, docked as a tab beside Overview, available next to the chat view. Group by Sessions (default, flat list), Pinned (flat list of pinned chats), Projects or Agents; the choice is remembered. Pinned chats also show a small pin icon after the title.
 - Status order: Needs input, Errored, Unread, Working, Draft, Idle, Status unavailable. Unread ranks above Working on purpose, which differs from the core order.
 - Filter by status, or show only chats that need you (Needs input, Errored, Unread). The count beside the filter toggles that view; it is amber only when a chat needs input or errored.
+- Instant search right under the filter bar: narrows listed chats as you type (case-insensitive NFKC multi-word match across visible title, agent, project name, model, messaging source and status), temporarily expands collapsed groups while searching without changing saved collapse state, and clears on `Escape` or the clear button without making extra gateway requests.
 - A "Next chat that needs me" palette command and an unbound keybind action. The command refreshes chat and live status before it picks a chat.
 - Each row's dot shows the same status as its label, in the same colors as core's dots. A chat the plugin sees working shows a spinner instead. Core's own dot is not used here: it is keyed by chat id for the window's connection only, so beside the plugin's label it could disagree (for example another agent's Needs input). Core states the plugin does not track, such as a background job, delegated work or a stalled turn, are not shown.
 - Idle and Unread rows also show the time since the chat's last activity (`Idle · 5d`, `Unread · 2h`), in the same units as core's Chats sidebar; hover the status for the exact time. It comes from the stored `last_active` time, so it counts from the last recorded activity.
@@ -59,7 +60,7 @@ The beta is a single file, `plugin.js`, attached to each [GitHub release](https:
    - Hermes Webapp: the folder is on the machine that serves the Webapp, under that machine's `HERMES_HOME`.
    - In Desktop, the folder button in Settings > Plugins opens the desktop plugins folder for you.
 4. Open the command palette (Cmd+K on macOS, Ctrl+K on Linux) and run "Reload desktop plugins".
-5. Turn on "Session Status Sidebar" in Settings > Plugins. A "Chat status" tab appears in the right sidebar.
+5. Turn on "Chat Status Sidebar" in Settings > Plugins. A "Chat status" tab appears in the right sidebar.
 
 ### Updating
 

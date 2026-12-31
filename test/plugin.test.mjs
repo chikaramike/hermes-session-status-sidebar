@@ -39,7 +39,7 @@ function fakeCtx() {
 
 test('default export has the catalog id and ships disabled', () => {
   assert.equal(plugin.id, 'session-status-sidebar')
-  assert.equal(plugin.name, 'Session Status Sidebar')
+  assert.equal(plugin.name, 'Chat Status Sidebar')
   assert.equal(plugin.defaultEnabled, false)
   assert.equal(typeof plugin.register, 'function')
 })

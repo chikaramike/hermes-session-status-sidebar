@@ -3,12 +3,14 @@ import { describe, test } from 'node:test'
 
 import {
   buildLive,
+  buildView,
   collectLive,
   focusKey,
   invalidationFor,
   isReadOnBackend,
   listableRows,
   nextErrored,
+  nextNeedsYou,
   nextUnseen,
   openGatewayOwner,
   openGatewayOwnerForState,
@@ -346,6 +348,61 @@ describe('unread versus busy', () => {
     assert.equal(statusBucket(row('x'), busy), 'working')
     const settled = buildLive(active, new Set(), { 'rt-x': false }, new Set([K('x')]))
     assert.equal(statusBucket(row('x'), settled), 'unread')
+  })
+
+  test('stored unread also yields to Working while busy and returns to Unread once busy clears', () => {
+    const active = P({ sessions: [{ id: 'rt-x', session_key: 'x', status: 'idle' }] }, ATLAS)
+    const unreadRow = row('x', 'atlas', 'local', { unread: true })
+    const busy = buildLive(active, new Set(), { 'rt-x': true }, new Set())
+    assert.equal(statusBucket(unreadRow, busy), 'working')
+    const settled = buildLive(active, new Set(), { 'rt-x': false }, new Set())
+    assert.equal(statusBucket(unreadRow, settled), 'unread')
+  })
+
+  test('busy + stored unread: recovers to Unread on lost live coverage, yields to Needs input, and leaves/returns to Needs you counts and nextNeedsYou', async () => {
+    const unreadRow = row('x', 'atlas', 'local', { unread: true, message_count: 3 })
+    const active = P({ sessions: [{ id: 'rt-x', session_key: 'x', status: 'working' }] }, ATLAS)
+    const busyLive = buildLive(active, new Set(), { 'rt-x': true }, new Set())
+
+    // While busy: bucket is Working, so it leaves Needs you count and nextNeedsYou.
+    const busyView = buildView([unreadRow], busyLive, { mode: 'sessions', buckets: null, needsYouOnly: false, readLocal: false })
+    assert.equal(busyView.needsYou, 0)
+    assert.equal(nextNeedsYou(busyView.sorted, null), null)
+    assert.equal(busyView.groups[0].entries[0].bucket, 'working')
+
+    // Needs input + busy + stored unread still shows Needs input.
+    const waitingActive = P({ sessions: [{ id: 'rt-x', session_key: 'x', status: 'waiting' }] }, ATLAS)
+    const waitingBusyLive = buildLive(waitingActive, new Set(), { 'rt-x': true }, new Set())
+    assert.equal(statusBucket(unreadRow, waitingBusyLive), 'needs-input')
+
+    // If polling fails / live coverage drops mid-turn, collectLive returns emptyLive() with
+    // no working or byRuntime entries, so even a stale busyBySession entry clears and stored
+    // row.unread surfaces immediately (never stuck on Working).
+    const failedActive = await collectLive({ request: async () => { throw new Error('socket closed') } }, ATLAS)
+    const lostLive = buildLive(failedActive, new Set(), { 'rt-x': true }, new Set())
+    assert.equal(statusBucket(unreadRow, lostLive), 'unread')
+
+    const lostView = buildView([unreadRow], lostLive, { mode: 'sessions', buckets: null, needsYouOnly: false, readLocal: false })
+    assert.equal(lostView.needsYou, 1)
+    assert.equal(nextNeedsYou(lostView.sorted, null)?.row.id, 'x')
+  })
+
+  test('stored unread still wins over unknown when a row is both busy and ambiguous', () => {
+    const unreadRow = row('x', 'wren', 'harbor', { unread: true, message_count: 3 })
+    const key = scopedKey('harbor', 'wren', 'x')
+    const liveState = {
+      covered: new Set(['agent:harbor:wren']),
+      needsInput: new Set(),
+      errored: new Set(),
+      busy: new Set([key]),
+      unseen: new Set(),
+      ambiguous: new Set([key])
+    }
+
+    assert.equal(statusBucket(unreadRow, liveState), 'unread')
+    const view = buildView([unreadRow], liveState, { mode: 'sessions', buckets: null, needsYouOnly: false, readLocal: false })
+    assert.equal(view.needsYou, 1)
+    assert.equal(nextNeedsYou(view.sorted, null)?.row.id, 'x')
   })
 
   test('the stored unread flag is a stored fact and holds without coverage', () => {

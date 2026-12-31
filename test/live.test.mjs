@@ -387,6 +387,24 @@ describe('unread versus busy', () => {
     assert.equal(nextNeedsYou(lostView.sorted, null)?.row.id, 'x')
   })
 
+  test('stored unread still wins over unknown when a row is both busy and ambiguous', () => {
+    const unreadRow = row('x', 'wren', 'harbor', { unread: true, message_count: 3 })
+    const key = scopedKey('harbor', 'wren', 'x')
+    const liveState = {
+      covered: new Set(['agent:harbor:wren']),
+      needsInput: new Set(),
+      errored: new Set(),
+      busy: new Set([key]),
+      unseen: new Set(),
+      ambiguous: new Set([key])
+    }
+
+    assert.equal(statusBucket(unreadRow, liveState), 'unread')
+    const view = buildView([unreadRow], liveState, { mode: 'sessions', buckets: null, needsYouOnly: false, readLocal: false })
+    assert.equal(view.needsYou, 1)
+    assert.equal(nextNeedsYou(view.sorted, null)?.row.id, 'x')
+  })
+
   test('the stored unread flag is a stored fact and holds without coverage', () => {
     assert.equal(statusBucket(row('x', 'wren', 'local', { unread: true }), buildLive(undefined, new Set(), {})), 'unread')
   })

@@ -348,6 +348,15 @@ describe('unread versus busy', () => {
     assert.equal(statusBucket(row('x'), settled), 'unread')
   })
 
+  test('stored unread also yields to Working while busy and returns to Unread once busy clears', () => {
+    const active = P({ sessions: [{ id: 'rt-x', session_key: 'x', status: 'idle' }] }, ATLAS)
+    const unreadRow = row('x', 'atlas', 'local', { unread: true })
+    const busy = buildLive(active, new Set(), { 'rt-x': true }, new Set())
+    assert.equal(statusBucket(unreadRow, busy), 'working')
+    const settled = buildLive(active, new Set(), { 'rt-x': false }, new Set())
+    assert.equal(statusBucket(unreadRow, settled), 'unread')
+  })
+
   test('the stored unread flag is a stored fact and holds without coverage', () => {
     assert.equal(statusBucket(row('x', 'wren', 'local', { unread: true }), buildLive(undefined, new Set(), {})), 'unread')
   })

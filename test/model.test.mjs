@@ -70,8 +70,8 @@ describe('statusBucket and RANK', () => {
     assert.equal(statusBucket(r, live({ errored: new Set(['s1']), busy: new Set(['s1']) })), 'errored')
   })
 
-  test('unread beats working', () => {
-    assert.equal(statusBucket(row({ unread: true }), live({ busy: new Set(['s1']) })), 'unread')
+  test('working beats stored unread on the same row, while unread rows stay unread when not busy', () => {
+    assert.equal(statusBucket(row({ unread: true }), live({ busy: new Set(['s1']) })), 'working')
     assert.equal(statusBucket(row({ unread: true, is_active: true }), live()), 'unread')
   })
 

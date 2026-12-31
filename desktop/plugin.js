@@ -84,8 +84,10 @@ export function statusBucket(row, live) {
     return 'errored'
   }
 
-  // The row's own stored unread flag is a stored fact.
-  if (row.unread) {
+  // The row's own stored unread flag is a stored fact, but a live running turn
+  // still shows Working until busy clears (a multi-step turn can advance
+  // last_active past last_read_at while still streaming).
+  if (row.unread && !has(state.busy, key)) {
     return 'unread'
   }
 
